@@ -894,25 +894,73 @@ def save_csv(path, rows):
     os.replace(tmp, path)
 
 
+def prepare_output_file(path, resume=False, overwrite=False):
+    """输出文件防误覆盖与断点恢复。
+
+    - 文件不存在或为空：返回 []（全新采集）。
+    - 文件非空且未指定 --resume / --overwrite：退出码 4 拒绝执行（绝不静默覆盖旧成果）。
+    - --resume：严格校验 38 列表头一致，按 review_id 去重恢复已有行。
+    - 仅 --overwrite：允许本次运行原子覆盖旧文件（首次 save_csv 前旧文件仍保留）。
+    """
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return []
+    if not resume and not overwrite:
+        print(f"[拒绝覆盖] 输出文件 {path} 已存在且非空（可能是此前已采集的成果）。\n"
+              f"  - 接着上次继续采：在原命令后加 --resume\n"
+              f"  - 另存为新一批：换一个新的 --out 文件名\n"
+              f"  - 确认清空旧文件重新采集：显式加 --overwrite", flush=True)
+        raise SystemExit(4)
+    if not resume:
+        return []
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        rdr = csv.DictReader(f)
+        if rdr.fieldnames != FIELDS:
+            print(f"[错误] {path} 表头与当前 38 列 FIELDS 不一致，不能续跑，请更换 --out 文件名。", flush=True)
+            raise SystemExit(4)
+        out, seen = [], set()
+        for r in rdr:
+            rid = r.get("review_id") or ""
+            if rid and rid != NA:
+                if rid in seen:
+                    continue
+                seen.add(rid)
+            out.append({k: (r[k] if r.get(k) is not None else NA) for k in FIELDS})
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description="当当移动端匿名评论采集器（38列统一字段、强制三核心字段）")
-    ap.add_argument("--seed-pids",
-                    default="1309821137,1364193367,1438138285,1322754872,1477608567,1218675086,1218673686,1218836186,1358395530,1499520450",
-                    help="优先入池的已知真实评论充足种子商品 ID（默认非图书实物商品：家纺/零食/清洁/玩具，利于商品图与文不符研究），逗号分隔")
+    default_seeds = "1309821137,1364193367,1438138285,1322754872,1477608567,1218675086,1218673686,1218836186,1358395530,1499520450"
+    ap.add_argument("--seed-pids", default=None,
+                    help=f"优先入池的种子商品 pid（逗号分隔）。不传且未给 --seed-pids-file 时使用内置种子：{default_seeds}")
+    ap.add_argument("--seed-pids-file", default="",
+                    help="从 txt 文件读取种子 pid（逗号/空格/换行分隔，一行一个最佳），适合大批量共享商品池；给了该文件则不再自动混入内置种子")
     ap.add_argument("--keywords",
                     default="积木拼装玩具,滴露消毒液,良品铺子,电磁炉家用",
                     help="跨品类选品关键词（逗号分隔；传空字符串 \"\" 可跳过搜索只用 seed-pids）")
     ap.add_argument("--sort-type", default="sales_1", help="搜索排序类型（官方 nav.tpl：sales_1 销量、default_0 默认、score_1 好评），默认 sales_1")
     ap.add_argument("--include-books", action="store_true",
-                    help="搜索候选中包含图书（默认仅保留 is_publication!='1' 的非图书实物商品；显式 --seed-pids 不受此过滤影响）")
-    ap.add_argument("--max-products", type=int, default=10, help="最多入池轮询的有效商品数（默认 10）")
+                    help="搜索候选中包含图书（默认仅保留 is_publication!='1' 且类目非 01. 开头的非图书实物商品；显式 seed-pids 不受此过滤影响）")
+    ap.add_argument("--max-products", type=int, default=10, help="最多入池轮询的有效商品数（默认 10；大批量请调大，如 50~200）")
     ap.add_argument("--min-review-count", type=int, default=40, help="非种子搜索候选入池的搜索侧最低评论总数门槛（默认 40；种子 pid 不受此限）")
-    ap.add_argument("--max-pages-per-product", type=int, default=40, help="单商品最大翻页上限（每页 20 条）")
-    ap.add_argument("--limit", type=int, default=300, help="目标评论条数，默认 300")
+    ap.add_argument("--min-page1-reviews", type=int, default=10,
+                    help="入池商品 App 接口第 1 页至少返回的真实用户评论条数（默认 10，用于过滤“总数高但几乎全是自动好评”的商品）")
+    ap.add_argument("--max-pages-per-product", type=int, default=40, help="单商品最大翻页上限（每页 20 条，默认 40 页=最多 800 条/商品；大批量可调大如 100）")
+    ap.add_argument("--limit", type=int, default=300, help="目标评论总条数（含 --resume 恢复的行），默认 300")
     ap.add_argument("--sleep", type=float, default=SAFE_MIN_SLEEP, help=f"请求间隔秒数（下限 {SAFE_MIN_SLEEP}s，只能调高）")
-    ap.add_argument("--proxy", default="", help="可选国内代理 URL；默认空=国内本机直连")
-    ap.add_argument("--out", default="dangdang_reviews.csv", help="输出 CSV 路径")
+    ap.add_argument("--proxy", default="", help="可选国内代理 URL；默认空=国内本机直连（严禁海外代理）")
+    ap.add_argument("--out", default="dangdang_reviews.csv", help="输出 CSV 路径（已存在且非空时须加 --resume 或 --overwrite，否则退出码 4 拒绝覆盖）")
+    ap.add_argument("--resume", action="store_true", help="从 --out 已有 CSV 恢复行与 review_id 去重集合继续采集")
+    ap.add_argument("--overwrite", action="store_true", help="显式允许覆盖 --out 已有文件（与 --resume 同时给时以 --resume 为准）")
     args = ap.parse_args()
+
+    if args.seed_pids_file and not os.path.exists(args.seed_pids_file):
+        print(f"[错误] --seed-pids-file 文件不存在：{args.seed_pids_file}", flush=True)
+        return 1
+
+    # 在任何网络请求前先检查输出文件，杜绝误覆盖
+    rows = prepare_output_file(args.out, args.resume, args.overwrite)
+    seen = {r["review_id"] for r in rows if r.get("review_id") not in (None, "", NA)}
 
     sleep = max(float(args.sleep), SAFE_MIN_SLEEP)
     client = DangdangMobileClient(sleep=sleep, proxy=args.proxy)
@@ -921,18 +969,25 @@ def main():
     stopped_reason = "target_reached"
     skipped_core = 0
 
-    seed_pids = [p.strip() for p in args.seed_pids.split(",") if p.strip().isdigit()]
+    seed_raw = args.seed_pids if args.seed_pids is not None else ("" if args.seed_pids_file else default_seeds)
+    seed_pids = [p.strip() for p in seed_raw.split(",") if p.strip().isdigit()]
+    if args.seed_pids_file:
+        for p in re.split(r"[,\s]+", open(args.seed_pids_file, encoding="utf-8-sig").read()):
+            p = p.strip()
+            if p.isdigit() and p not in seed_pids:
+                seed_pids.append(p)
     keywords = [k.strip() for k in args.keywords.split(",") if k.strip()]
 
-    rows, seen = [], set()
     prod_map, js_map, next_pg, pages_per_item, added_per_item = {}, {}, {}, {}, {}
 
+    if rows:
+        print(f"[断点续采] 已从 {args.out} 恢复 {len(rows)} 条已有评论（review_id 去重），继续采到目标 {args.limit} 条", flush=True)
     print(f"[启动] 当当移动端匿名采集（无需登录），目标 {args.limit} 条，间隔 {sleep}s，国内直连", flush=True)
 
     try:
         # 1) 候选队列：种子优先，然后各搜索关键词按轮次交错（保证品类多样）
         kw_lists = {}
-        for kw in keywords:
+        for kw in (keywords if len(rows) < args.limit else []):
             collected_kw, seen_kw = [], set()
             try:
                 for spg in (1, 2, 3):
@@ -987,15 +1042,13 @@ def main():
                 continue
             p1_list = p1.get("comments") or []
             print(f"[入池检查] {pid} 《{prod['title'][:22]}》 价={prod['price']} 评论总数={prod['spu_review_count']} 首页解析={len(p1_list)} 条", flush=True)
-            if not p1["ok"] or not p1_list:
-                print(f"  -> 首页评论为空，剔除该商品", flush=True)
+            if not p1["ok"] or len(p1_list) < max(1, int(args.min_page1_reviews)):
+                print(f"  -> 首页真实评论 {len(p1_list)} 条 < 入池门槛 {args.min_page1_reviews}（多为自动好评或评论过少），剔除该商品", flush=True)
                 continue
 
             prod["app_summary"] = p1.get("app_summary") or {}
             prod_map[pid] = prod
             js_map[pid] = p1.get("js_globals") or {}
-            next_pg[pid] = 2  # 第 1 页已采
-            pages_per_item[pid] = 1
             added_per_item[pid] = 0
             active_pids.append(pid)
 
@@ -1010,6 +1063,10 @@ def main():
                     continue
                 rows.append(r)
                 added_per_item[pid] += 1
+            # 续跑时首页已全量去重合并；按该商品累计条数推算下一页（若上次在某页中途停止，会重读该页并靠 review_id 去重补齐尾部）
+            cnt_pid_total = sum(1 for r in rows if r["spu_id"] == pid)
+            next_pg[pid] = max(2, (cnt_pid_total // 20) + 1)
+            pages_per_item[pid] = next_pg[pid] - 1
             save_csv(args.out, rows)
 
         print(f"[池就绪] 有效入池商品 {len(active_pids)} 个: {active_pids}，当前累计 {len(rows)} 条", flush=True)
@@ -1027,8 +1084,7 @@ def main():
                 try:
                     res = client.get_review_page_next(prod_map[pid], js_map[pid], pg)
                 except TransientNetworkError as e:
-                    print(f"[轮询网络跳过] pid={pid} p{pg}: {e}", flush=True)
-                    next_pg[pid] = pg + 1
+                    print(f"[轮询网络波动] pid={pid} p{pg}: {e}（保留页码下轮再试，不跳页）", flush=True)
                     continue
                 next_pg[pid] = pg + 1
                 pages_per_item[pid] = pg
@@ -1074,7 +1130,7 @@ def main():
     for r in rows:
         ex = json.loads(r["extra_json"])
         ex["sample_sku_review_count"] = sku_cnt.get(r["sku_id"], 0)
-        ex["item_collected_in_run"] = added_per_item.get(r["spu_id"], 0)
+        ex.setdefault("item_collected_in_run", added_per_item.get(r["spu_id"], 0))
         r["extra_json"] = as_json(ex)
 
     save_csv(args.out, rows)
@@ -1083,6 +1139,8 @@ def main():
                       "collected": added_per_item.get(p, 0), "pages_fetched": pages_per_item.get(p, 0)}
                   for p in prod_map}
     stats = build_stats(rows, client, client.sleep, args.limit, elapsed, stopped_reason, skipped_core, pool_brief)
+    stats["resume_used"] = bool(args.resume)
+    stats["total_rows_in_csv"] = len(rows)
     stats_path = os.path.splitext(args.out)[0] + "_stats.json"
     with open(stats_path, "w", encoding="utf-8") as f:
         json.dump(stats, f, ensure_ascii=False, indent=2)

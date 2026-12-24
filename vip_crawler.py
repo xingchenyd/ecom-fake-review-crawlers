@@ -518,6 +518,34 @@ def save_csv(path, rows):
     os.replace(tmp, path)
 
 
+def prepare_output_file(path, resume=False, overwrite=False):
+    """输出文件防误覆盖与断点恢复（与当当/淘宝完全一致的规则，退出码 4 表示拒绝覆盖）。"""
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return []
+    if not resume and not overwrite:
+        print(f"[拒绝覆盖] 输出文件 {path} 已存在且非空（可能是此前已采集的成果）。\n"
+              f"  - 接着上次继续采：在原命令后加 --resume\n"
+              f"  - 另存为新一批：换一个新的 --out 文件名\n"
+              f"  - 确认清空旧文件重新采集：显式加 --overwrite", flush=True)
+        raise SystemExit(4)
+    if not resume:
+        return []
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        rdr = csv.DictReader(f)
+        if rdr.fieldnames != FIELDS:
+            print(f"[错误] {path} 表头与当前 38 列 FIELDS 不一致，不能续跑，请更换 --out 文件名。", flush=True)
+            raise SystemExit(4)
+        out, seen = [], set()
+        for r in rdr:
+            rid = r.get("review_id") or ""
+            if rid and rid != NA:
+                if rid in seen:
+                    continue
+                seen.add(rid)
+            out.append({k: (r[k] if r.get(k) is not None else NA) for k in FIELDS})
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description="唯品会评论采集器（productId->spuId 正确链路，38列，强制三核心与 spuId 一致）")
     ap.add_argument("--state", required=True, help="Playwright storage_state JSON（含 .vip.com 登录 cookie）")
@@ -530,13 +558,21 @@ def main():
     ap.add_argument("--page-size", type=int, default=20, help="每页评论数（实测 20 稳定且翻页无重叠），默认 20")
     ap.add_argument("--sleep", type=float, default=SAFE_MIN_SLEEP, help=f"任意两次接口请求最小间隔秒数（下限 {SAFE_MIN_SLEEP}s，只能调高）")
     ap.add_argument("--proxy", default="", help="可选国内住宅代理 URL；默认空=本机直连（严禁海外代理）")
-    ap.add_argument("--out", default="vip_reviews.csv", help="输出 CSV 路径")
+    ap.add_argument("--out", default="vip_reviews.csv", help="输出 CSV 路径（已存在且非空时须加 --resume 或 --overwrite，否则退出码 4 拒绝覆盖）")
+    ap.add_argument("--resume", action="store_true",
+                    help="从 --out 已有 CSV 恢复行并自动跳过已采 review_id（为避免唯品会不满 20 条的短页漏采，续跑从第 1 页起重扫并去重）")
+    ap.add_argument("--overwrite", action="store_true", help="显式允许覆盖 --out 已有文件（与 --resume 同时给时以 --resume 为准）")
     args = ap.parse_args()
+
+    # 在读取登录态与发任何网络请求前先检查输出文件，杜绝误覆盖
+    rows = prepare_output_file(args.out, args.resume, args.overwrite)
+    seen = {r["review_id"] for r in rows if r.get("review_id") not in (None, "", NA)}
+    resumed_rows_count = len(rows)
 
     sleep = max(float(args.sleep), SAFE_MIN_SLEEP)
     client = VipClient(args.state, sleep=sleep, proxy=args.proxy)
     if not client.has_token:
-        print("[错误] --state 中缺少唯品会 PASSPORT_ACCESS_TOKEN（请先在浏览器登录唯品会并导出 storage_state）。")
+        print("[错误] --state 中缺少唯品会 PASSPORT_ACCESS_TOKEN（请先用 python export_login_state.py --platform vip 登录导出）。")
         return 1
 
     t0 = time.time()
@@ -544,8 +580,8 @@ def main():
     stopped_reason = "target_reached"
     skipped_core = 0
     skipped_mismatch = 0
-    seen = set()
-    rows = []
+    if rows:
+        print(f"[断点续采] 已从 {args.out} 恢复 {resumed_rows_count} 条（review_id 去重），继续采到目标 {args.limit} 条", flush=True)
     pool = []           # 真实 spu_id 字符串列表
     pool_set = set()
     per_spu = {}
@@ -567,7 +603,7 @@ def main():
 
     if pool:
         print(f"[模式] --spu-ids 直连模式：跳过 shopping 搜索/module 接口，直接使用 {len(pool)} 个已知真实 spuId", flush=True)
-    else:
+    elif len(rows) < args.limit:
         keywords = [k.strip() for k in args.keywords.split(",") if k.strip()]
         print(f"[模式] 关键词两段式链路（productId -> module/list/v2 真 spuId）：关键词 {keywords}", flush=True)
         try:
@@ -603,11 +639,14 @@ def main():
 
     # 2) 跨 SPU 轮询翻页（保证多商品、多品牌覆盖）
     if pool and stopped_reason == "target_reached":
+        # 续跑时从第 1 页起重扫并用 seen 跳过已采 review_id（唯品会部分 SPU 单页不足 20 条，按条数推算页码会漏评论）
         page_map = {s: 1 for s in pool}
         active = list(pool)
         max_pg = min(int(args.max_pages_per_product), MAX_PAGES_HARD_CAP)
         page_size = min(max(1, int(args.page_size)), 20)  # 上限 20，防大 pageSize 触发风控
         stagnant = 0
+        net_errs = {}
+        caught_up = not bool(resumed_rows_count)  # 续跑追赶历史页期间不计入 stagnant，避免误判停滞提前退出
         try:
             while len(rows) < args.limit and active and stagnant < 3:
                 before = len(rows)
@@ -624,8 +663,16 @@ def main():
                         stopped_reason = f"risk_control_stopped: {e}"
                         print(f"[风控停止] 评论接口 spu={s} p{pg}: {e}", flush=True)
                         break
+                    except requests.exceptions.RequestException as e:
+                        # 家用网络瞬时超时/断连：不永久丢弃该 SPU，保留页码下轮再试（受 stagnant<3 与单 SPU 3 次上限保护）
+                        net_errs[s] = net_errs.get(s, 0) + 1
+                        print(f"  [网络波动] spu={s} p{pg}: {type(e).__name__}（累计 {net_errs[s]} 次），保留该页下轮再试", flush=True)
+                        if net_errs[s] >= 3:
+                            page_map[s] = max_pg + 1
+                        continue
                     except Exception as e:
-                        print(f"  [评论接口异常] spu={s} p{pg}: {e}，跳过该 SPU 后续页", flush=True)
+                        # 非风控的业务异常（如单 SPU 已下架/业务码非成功）只跳过该 SPU，不影响其余 SPU
+                        print(f"  [评论接口业务异常] spu={s} p{pg}: {e}，跳过该 SPU 后续页", flush=True)
                         page_map[s] = max_pg + 1
                         continue
 
@@ -660,7 +707,9 @@ def main():
                     print(f"  [评论] spu={s} p{pg}: 接口 {len(items)} 条，新增有效 {added_here}，累计 {len(rows)}/{args.limit}", flush=True)
                     save_csv(args.out, rows)
                 active = [s for s in active if page_map[s] <= max_pg]
-                stagnant = stagnant + 1 if len(rows) == before else 0
+                if len(rows) > before:
+                    caught_up = True
+                stagnant = (stagnant + 1 if len(rows) == before else 0) if caught_up else 0
                 if stopped_reason != "target_reached":
                     break
         except Exception as e:
@@ -681,8 +730,13 @@ def main():
 
     save_csv(args.out, rows)
     elapsed = time.time() - t0
+    per_spu_total = {}
+    for r in rows:
+        per_spu_total[r["spu_id"]] = per_spu_total.get(r["spu_id"], 0) + 1
     extra_info = {
         "per_spu_added": per_spu,
+        "resumed_rows_restored": resumed_rows_count,
+        "per_spu_total_in_csv": per_spu_total,
         "skipped_rows_spu_mismatch": skipped_mismatch,
         "missing_reasons": {
             "sku_review_count": "平台不公开 SKU 原生评论总数（样本内计数见 extra_json.sample_sku_review_count）",

@@ -21,3 +21,7 @@ state*.json
 *cookie*.json
 storage_state.json
 *.har
+*_verify_report.json
+meta_cache/
+vip_login_state.json
+taobao_login_state.json

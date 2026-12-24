@@ -585,6 +585,7 @@ class BrowserMtopClient:
         self.window = deque()
         self.last_ts = [0.0]
         self.requests_made = 0
+        self.last_nav_ts = 0.0
         self.pages = {}
         self.ctx = None
         self.browser = None
@@ -639,6 +640,14 @@ class BrowserMtopClient:
         except Exception:
             pass
 
+    def _pace_nav(self):
+        """商品详情页导航限速：任意两次真实页面跳转间隔 >= max(6s, min(sleep, 12s))（默认约 9.5s）。"""
+        min_nav = max(6.0, min(self.sleep, 12.0))
+        dt = time.time() - self.last_nav_ts
+        if dt < min_nav:
+            time.sleep(min_nav - dt)
+        self.last_nav_ts = time.time()
+
     def ensure_item_page(self, item):
         """复用单个已正常加载的页面顺序访问商品页（天猫会自动跳 detail.tmall.com）。
         实测 CDP 模式下频繁 ctx.new_page() 创建全新 about:blank 标签跨域跳转易卡死，复用已加载标签极稳定。
@@ -666,6 +675,7 @@ class BrowserMtopClient:
 
         cur = page.url or ""
         if (f"id={item}" not in cur) or ("login" in cur) or ("_____tmd_____" in cur) or ("punish" in cur):
+            self._pace_nav()
             try:
                 page.goto(f"https://item.taobao.com/item.htm?id={item}", wait_until="domcontentloaded", timeout=30000)
             except Exception as e:
@@ -701,7 +711,16 @@ class BrowserMtopClient:
                     return m
         page = self.ensure_item_page(item)
         html = page.content()
-        return parse_from_meta_html(html, item)
+        m = parse_from_meta_html(html, item)
+        # 自动写入本地商品页 HTML 缓存：续跑/分批补采同一商品时直接读缓存，不再重复打开页面
+        if local_html_dir and m and m.get("title") not in (None, NA) and m.get("price") not in (None, NA) and m.get("spu_images"):
+            os.makedirs(local_html_dir, exist_ok=True)
+            fp = os.path.join(local_html_dir, f"tb_meta_{item}.html")
+            tmp_fp = fp + ".tmp"
+            with open(tmp_fp, "w", encoding="utf-8") as f:
+                f.write(html)
+            os.replace(tmp_fp, fp)
+        return m
 
     def _get_token(self):
         for scope in (["https://h5api.m.taobao.com/"], ["https://item.taobao.com/"]):
@@ -943,6 +962,34 @@ def save_csv(path, rows):
     os.replace(tmp, path)
 
 
+def prepare_output_file(path, resume=False, overwrite=False):
+    """输出文件防误覆盖与断点恢复（退出码 4 表示文件已存在、拒绝误覆盖）。"""
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return []
+    if not resume and not overwrite:
+        print(f"[拒绝覆盖] 输出文件 {path} 已存在且非空（可能是此前已采集的成果）。\n"
+              f"  - 接着上次继续采：在原命令后加 --resume\n"
+              f"  - 另存为新一批：换一个新的 --out 文件名\n"
+              f"  - 确认清空旧文件重新采集：显式加 --overwrite", flush=True)
+        raise SystemExit(4)
+    if not resume:
+        return []
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        rdr = csv.DictReader(f)
+        if rdr.fieldnames != FIELDS:
+            print(f"[错误] {path} 表头与当前 38 列 FIELDS 不一致，不能续跑，请更换 --out 文件名。", flush=True)
+            raise SystemExit(4)
+        out, seen = [], set()
+        for r in rdr:
+            rid = r.get("review_id") or ""
+            if rid and rid != NA:
+                if rid in seen:
+                    continue
+                seen.add(rid)
+            out.append({k: (r[k] if r.get(k) is not None else NA) for k in FIELDS})
+    return out
+
+
 def norm_item(s):
     s = (s or "").strip()
     if s.isdigit():
@@ -950,7 +997,7 @@ def norm_item(s):
     m = re.search(r"[?&](?:id|itemId)=(\d+)", s)
     if m:
         return m.group(1)
-    m = re.search(r"(\d{11,13})", s)
+    m = re.search(r"(?<!\d)(\d{10,15})(?!\d)", s)
     return m.group(1) if m else ""
 
 
@@ -969,55 +1016,83 @@ def finalize_sku_counts(rows):
 def main():
     ap = argparse.ArgumentParser(description="淘宝/天猫采集器（默认浏览器内 JSONP，商品页内嵌 JSON 商详，38列强制三核心）")
     ap.add_argument("--state", default="", help="Playwright storage_state JSON（--mode python 必填；独立浏览器模式用于注入 cookie）")
-    ap.add_argument("--mode", choices=["browser", "python"], default="browser", help="评论采集模式（默认 browser=真实浏览器页面内 JSONP，原生 TLS 指纹）")
+    ap.add_argument("--mode", choices=["browser", "python"], default="browser", help="评论采集模式（默认且推荐 browser=真实浏览器页面内 JSONP，原生 TLS 指纹）")
+    ap.add_argument("--allow-unsafe-mode", action="store_true",
+                    help="仅供研究对照：显式允许非 CDP 独立浏览器注入 Cookie 模式或 --mode python（实测易触发 RGV587/x5sec 并连带掉线，正常采集严禁使用）")
     ap.add_argument("--attach-cdp", default="", help="可选：连接已打开的浏览器 CDP 地址（如 http://127.0.0.1:9222），直接复用其中已登录的淘宝会话")
-    ap.add_argument("--items", default="891644124146,666640816810,730344766230,736750577642",
-                    help="商品 ID 或链接，逗号分隔")
+    default_items = "891644124146,666640816810,730344766230,736750577642"
+    ap.add_argument("--items", default=None,
+                    help=f"商品 ID 或商品链接（含 id=数字），逗号分隔。不传且未给 --items-file 时用内置测试商品：{default_items}")
+    ap.add_argument("--items-file", default="",
+                    help="从 txt 文件读取商品 ID 或商品链接（逗号/空格/换行分隔，一行一个最佳；不要用淘口令或短链）；给了该文件则不再混入内置商品")
     ap.add_argument("--limit", type=int, default=300, help="目标评论总条数（含 --resume 已恢复行），默认 300")
-    ap.add_argument("--resume", action="store_true", help="从 --out 已有 CSV 恢复行与已采页码断点继续采集")
+    ap.add_argument("--resume", action="store_true", help="从 --out 已有 CSV 恢复行、review_id 去重并推算各商品下一页继续采集（--items 或 --items-file 应与原任务一致）")
+    ap.add_argument("--overwrite", action="store_true", help="显式允许覆盖 --out 已有文件（与 --resume 同时给时以 --resume 为准）")
     ap.add_argument("--sleep", type=float, default=19.0, help=f"任意两次 mtop 评论调用最小间隔秒数（硬下限 {SAFE_MIN_SLEEP}s，只能调高）")
-    ap.add_argument("--max-pages-per-item", type=int, default=30, help="单商品最大评论页数（每页 20 条）")
-    ap.add_argument("--meta-html-dir", default="", help="可选：本地已有 tb_meta_<item>.html 目录（浏览器模式优先用本地解析结果）")
+    ap.add_argument("--max-pages-per-item", type=int, default=30,
+                    help=f"单商品最大评论页数（每页 20 条，默认 30 页=600 条/商品；硬上限 {MAX_PAGES_PER_ITEM_SAFE} 页=1000 条/商品）")
+    ap.add_argument("--meta-html-dir", default="",
+                    help="可选：商品页 HTML 缓存目录。传入后首次抓取自动保存 tb_meta_<item>.html，续跑/补采直接读缓存、不再重复打开商品页")
     ap.add_argument("--profile-dir", default="", help="独立浏览器持久 profile 目录（未用 --attach-cdp 时生效）")
     ap.add_argument("--proxy", default="", help="可选国内代理（仅 --mode python 生效；严禁海外代理）")
-    ap.add_argument("--out", default="taobao_reviews.csv", help="输出 CSV 路径")
+    ap.add_argument("--out", default="taobao_reviews.csv", help="输出 CSV 路径（已存在且非空时须加 --resume 或 --overwrite，否则退出码 4 拒绝覆盖）")
     args = ap.parse_args()
 
+    if args.items_file and not os.path.exists(args.items_file):
+        print(f"[错误] --items-file 文件不存在：{args.items_file}", flush=True)
+        return 1
+
+    # 在启动浏览器与发任何请求前先检查输出文件，杜绝误覆盖
+    rows = prepare_output_file(args.out, args.resume, args.overwrite)
+    seen = {r["review_id"] for r in rows if r.get("review_id") not in (None, "", NA)}
+
     sleep = max(float(args.sleep), SAFE_MIN_SLEEP)
+    raw_item_tokens = []
+    if args.items is not None:
+        raw_item_tokens.extend(args.items.split(","))
+    elif not args.items_file:
+        raw_item_tokens.extend(default_items.split(","))
+    if args.items_file:
+        raw_item_tokens.extend(re.split(r"[,\s]+", open(args.items_file, encoding="utf-8-sig").read()))
+
     items = []
-    for x in args.items.split(","):
+    for x in raw_item_tokens:
         v = norm_item(x)
         if v and v not in items:
             items.append(v)
     if not items:
-        print("[错误] --items 未解析出有效商品 ID。")
+        print("[错误] --items / --items-file 未解析出有效商品 ID（请粘贴含 id=数字 的完整商品链接或纯数字商品 ID）。")
         return 1
+    # 安全模式硬门槛：实测纯 Python mtop 第 8 页触发 x5sec 并连带踢掉浏览器登录；
+    # 全新浏览器注入 Cookie（非 CDP）因缺少老号设备信任 Cookie 立即触发 RGV587。
+    # 因此默认只允许「--mode browser + --attach-cdp」，保护组员账号不被误操作触发风控。
+    if not args.allow_unsafe_mode:
+        if args.mode != "browser":
+            print("[安全拦截] 纯 Python mtop（--mode python）实测第 8 页左右必触发 x5sec 风控并连带淘宝掉线，已默认禁用。", flush=True)
+            print("  正常采集请按 README 使用：--mode browser --attach-cdp http://127.0.0.1:9222（连接你自己已登录的 Edge）。", flush=True)
+            return 1
+        if not args.attach_cdp:
+            print("[安全拦截] 淘宝采集默认要求使用 --attach-cdp 连接你已登录的真实浏览器（--mode browser + --attach-cdp）。", flush=True)
+            print("  实测原因：在全新浏览器目录里只注入 Cookie 会缺少老号设备信任 Cookie，mtop 评论接口第一次请求即返回 RGV587。", flush=True)
+            print("  正确两步（详见 README）：", flush=True)
+            print("    1) 用带 --remote-debugging-port=9222 和独立 --user-data-dir 的 Edge 打开并扫码登录淘宝。", flush=True)
+            print("    2) 运行：python taobao_crawler.py --mode browser --attach-cdp http://127.0.0.1:9222 --limit 300 --out tb_300.csv", flush=True)
+            return 1
     if args.mode == "python" and not args.state:
-        print("[错误] --mode python 必须提供 --state（含淘宝登录 cookie 的 storage_state.json）。")
+        print("[错误] --mode python 必须提供 --state。", flush=True)
         return 1
 
     t0 = time.time()
     crawl_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    rows = []
-    seen = set()
+    resumed_counts = {}
+    for r in rows:
+        it_r = str(r.get("spu_id") or "")
+        resumed_counts[it_r] = resumed_counts.get(it_r, 0) + 1
     per_item_added = {it: 0 for it in items}
-    page_map = {it: 1 for it in items}
+    page_map = {it: (resumed_counts.get(it, 0) // 20) + 1 for it in items}
 
-    # 断点续采：从已有 CSV 恢复，并按每商品已采条数推算下一页（20 条/页）
-    if args.resume and os.path.exists(args.out):
-        with open(args.out, encoding="utf-8-sig", newline="") as f:
-            for r in csv.DictReader(f):
-                rid = r.get("review_id") or ""
-                if rid and rid not in seen:
-                    seen.add(rid)
-                    rows.append(r)
-                    it = str(r.get("spu_id") or "")
-                    if it in per_item_added:
-                        per_item_added[it] += 1
-        for it in items:
-            cnt = per_item_added[it]
-            page_map[it] = (cnt // 20) + 1
-        print(f"[断点续采] 从 {args.out} 恢复 {len(rows)} 条已有评论，各商品起始页 page_map={page_map}", flush=True)
+    if rows:
+        print(f"[断点续采] 从 {args.out} 恢复 {len(rows)} 条已有评论（review_id 去重），各商品下一页起始 page_map={page_map}", flush=True)
 
     stopped_reason = "target_reached"
     skipped_core = 0
@@ -1037,22 +1112,10 @@ def main():
             print(f"[启动] 淘宝纯 Python mtop 备选模式（注意 TLS 指纹风险），目标 {args.limit} 条，间隔 {sleep}s", flush=True)
             m = PythonMtopClient(args.state, sleep=sleep, proxy=args.proxy)
 
-        # 商品元数据：全部来自商品页内嵌 JSON（或本地已保存商品页 HTML），绝不调用商详 mtop API
-        for it in items:
-            if args.mode == "browser":
-                meta_map[it] = m.fetch_meta(it, local_html_dir=args.meta_html_dir)
-            elif args.meta_html_dir and os.path.exists(os.path.join(args.meta_html_dir, f"tb_meta_{it}.html")):
-                meta_map[it] = parse_from_meta_html(
-                    open(os.path.join(args.meta_html_dir, f"tb_meta_{it}.html"), encoding="utf-8").read(), it)
-            else:
-                meta_map[it] = {}
-            mm = meta_map[it]
-            print(f"  [商详] item={it} title={str(mm.get('title'))[:24]} price={mm.get('price')} "
-                  f"shop={mm.get('shop_name')} star={mm.get('shop_star')} ship={mm.get('ship_from')} "
-                  f"imgs={len(mm.get('spu_images') or [])}", flush=True)
-            if len(rows) >= args.limit:
-                break
-
+        # 商品元数据按需懒加载：只为真正要采评论的商品读取内嵌 JSON（或 --meta-html-dir 本地缓存），
+        # 绝不调用商详 mtop API，也不会因 --items-file 有几千个商品就一次性打开几千个页面。
+        meta_map = {}
+        meta_invalid = set()
         active_items = list(items)
         page_map_eff = {it: max(1, page_map[it]) for it in items}
 
@@ -1065,6 +1128,35 @@ def main():
                 pg = page_map_eff[it]
                 if pg > max_pg:
                     continue
+                if it not in meta_map and it not in meta_invalid:
+                    try:
+                        if args.mode == "browser":
+                            meta_map[it] = m.fetch_meta(it, local_html_dir=args.meta_html_dir)
+                        elif args.meta_html_dir and os.path.exists(os.path.join(args.meta_html_dir, f"tb_meta_{it}.html")):
+                            meta_map[it] = parse_from_meta_html(
+                                open(os.path.join(args.meta_html_dir, f"tb_meta_{it}.html"), encoding="utf-8").read(), it)
+                        else:
+                            meta_map[it] = {}
+                    except RiskBlocked:
+                        raise
+                    except Exception as e:
+                        print(f"  [商详暂缺] item={it} 商品页读取异常（{type(e).__name__} {str(e)[:60]}），下轮重试", flush=True)
+                        continue
+                    mm = meta_map[it] or {}
+                    meta_ok = (mm.get("title") not in (None, NA, "") and mm.get("price") not in (None, NA, "")
+                               and bool(mm.get("spu_images")))
+                    print(f"  [商详] item={it} title={str(mm.get('title'))[:24]} price={mm.get('price')} "
+                          f"shop={mm.get('shop_name')} star={mm.get('shop_star')} ship={mm.get('ship_from')} "
+                          f"imgs={len(mm.get('spu_images') or [])} 三核心可用={meta_ok}", flush=True)
+                    if not meta_ok:
+                        print(f"  [跳过商品] item={it} 商品页三核心缺失（可能已下架/页面异常），不浪费评论接口配额", flush=True)
+                        meta_invalid.add(it)
+                        page_map_eff[it] = max_pg + 1
+                        page_map[it] = max_pg + 1
+                        for st_i in item_stats:
+                            if st_i["item"] == it:
+                                st_i["skipped_invalid_meta"] = True
+                        continue
                 try:
                     j = m.review_page(it, pg)
                 except RiskBlocked:
@@ -1133,7 +1225,7 @@ def main():
             stagnant = stagnant + 1 if len(rows) == before else 0
     except RiskBlocked as e:
         stopped_reason = f"risk_control_stopped: {e}"
-        print(f"[风控停止] {e}\n已原子保存 {len(rows)} 条到 {args.out}。请在浏览器窗口手动完成滑块/登录后加 --resume 重跑。", flush=True)
+        print(f"[风控停止] {e}\n已原子保存 {len(rows)} 条到 {args.out}。请在浏览器窗口手动完成滑块/登录后，重新执行原命令并加 --resume 续跑。", flush=True)
     except Exception as e:
         import traceback
         traceback.print_exc()

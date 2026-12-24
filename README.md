@@ -7,6 +7,312 @@
 - **三核心字段硬约束**：商品标题（`product_title`）、商品价格（`price`）、商品图（`sku_image_urls` / `spu_image_urls`）缺一不可，缺任一项的行直接丢弃并计入 `skipped_rows_missing_core`，**绝不把买家秀图片或用户头像当商品图**。
 - **安全与合规纪律**：单线程、固定安全间隔（代码内写死下限，只能调高不能调低）、遇风控码/滑块/TFS 立即停止（退出码 `2`）并保存断点，**不并发、不压测、不绕过验证码/滑块/WAF/接口签名**。仅供课程学术研究，请遵守各平台用户协议，勿用于商业用途。
 
+---
+
+## 0. 组员分工与标准操作流程（SOP · 一人一个平台，照着做即可）
+
+> 本节写给组内实际执行采集的同学。**请完整读完第 0 节再开始跑**；第 1~8 节是实测数据结果、字段口径与技术原理备查。
+
+### 0.1 分工方式与「铁律」（违反任何一条都可能导致账号被封或数据作废）
+
+1. **一人只负责一个平台**：当前阶段 3 人分工——**组员 A = 当当**、**组员 B = 唯品会**、**组员 C = 淘宝**。不要把三个平台的进程挤在同一台电脑、同一个 IP 下同时跑。
+2. **一人一账号、一网络**：唯品会和淘宝**各用各自己的账号**登录采集（淘宝尽量用正常购物的老号，别用刚注册的新小号）。不要把同一个淘宝/唯品会账号借给几个人同时爬。
+3. **限速只许调高、不许调低**：代码写死了安全间隔硬下限（当当 `2.0s`、唯品会 `3.0s`、淘宝评论接口 `18s` 且 `62s` 内最多 `3` 次，默认 `--sleep` 分别为 `2.0`/`3.0`/`19.0`）。**不要改源码里的 `SAFE_MIN_SLEEP` 常量**，也不要在短时间连开多个终端跑同一平台。
+4. **风控即停，绝不硬刚**：遇到滑块、验证码、`TFS`、`RGV587`、`x5sec`、登录失效，脚本会**立即停止（退出码 `2`）并保存已采部分**。绝不写循环脚本在退出后立刻自动重跑，绝不使用打码平台或绕过滑块的手段。
+5. **100% 真实采集、绝不伪造标签**：所有数据必须是脚本运行时实时从平台接口/页面拉取的，**绝不拿公开数据集补齐条数**，绝不手工编造评论或价格。`truth_label` 列在采集阶段**恒为 `NA`**（后续统一按「虚假=1、真实=0、百分之九十不确定=2、百分之三四十虚假=3」人工/模型标注）。
+6. **三核心缺一即弃**：代码在写入 CSV 前强制检查 `product_title`（标题）、`price`（正数价格）、商品官方图（`spu_image_urls` / `sku_image_urls`）。缺任一项的行**直接丢弃不写入**，并计入 `*_stats.json` 的 `skipped_rows_missing_core`。商品图绝不用买家秀图或用户头像冒充。
+7. **绝对不要用 Excel 打开 CSV 后再「另存为 CSV」**！
+   - 唯品会的 `spu_id`、`review_id` 是 **19 位数字**，Excel 另存 CSV 会把它变成 `1.94929E+18`，**后 4 位精度永久丢失、无法恢复**；
+   - Excel 还可能把日期字符串改格式、改编码导致中文乱码。
+   - **正确做法**：CSV 只由脚本生成和合并；想看数据，用我们提供的 `.xlsx` 预览文件，或在 Excel 里「另存为 `.xlsx`」查看（原 CSV 保持不动）。**绝不改动 38 列的名称和顺序。**
+8. **登录态文件保密**：`*login_state.json` / `state*.json` 里装着你的登录 Cookie（等于账号密码）。不要发给同学、不要发群里、不要传 GitHub（仓库 `.gitignore` 已屏蔽）。
+
+### 0.2 环境准备与网络自检（三平台通用，最先做）
+
+**（1）安装 Python 与依赖**
+
+- 安装 64 位 **Python 3.10 及以上**，安装时勾选 `Add python.exe to PATH`。
+- 下载本仓库代码（`git clone https://github.com/xingchenyd/ecom-fake-review-crawlers.git` 或直接下载 ZIP 解压），在解压目录（能看到 `requirements.txt` 的目录）打开终端执行：
+
+```bash
+python -m pip install -r requirements.txt -i https://pypi.org/simple
+```
+
+（若默认 pip 源本身能正常下载，直接 `pip install -r requirements.txt` 也可以；`pypi.org` 较慢时可换 `-i https://mirrors.aliyun.com/pypi/simple/`。）
+
+- 关于浏览器：脚本在 Windows 上优先调用系统自带的 **Microsoft Edge**（一般在 `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe` 或 `C:\Program Files\Microsoft\Edge\Application\msedge.exe`），通常**不需要**运行 `playwright install`。如果你的电脑没有 Edge 或运行时报找不到浏览器可执行文件，再执行一次：`python -m playwright install chromium`。
+- `verify_output.py`（验收工具）只用 Python 标准库，不装任何依赖也能跑。
+
+**（2）代理与出口 IP 自检（决定淘宝/唯品会成败的关键）**
+
+1. **关闭 Clash / V2Ray 的 TUN（虚拟网卡 / 全局接管）模式**。虽然三份代码的直连请求都设置了 `trust_env=False`（忽略系统 `HTTP_PROXY` 环境变量），但**挡不住 TUN 在网卡层把流量劫走到海外节点**。
+2. 若使用代理软件，规则模式请确保国内电商域名走**中国大陆直连**。不要用中国香港、日本、美国等任何境外节点访问淘宝/唯品会——实测境外落地 IP 会让淘宝直接返回 `RGV587` 并强制踢登录。
+3. 在浏览器地址栏打开 `https://myip.ipip.net` 或 `https://ip.sb`，确认显示的 IP 归属地是**中国大陆省市**（如「中国 湖南 长沙」）。**这一步必须做**，每次看到 IP 是海外就先关代理/关 TUN 再继续。
+4. **校园教育网共享 IP 说明**：大家在同一个学校出口 IP 下采集时，当当 PC 网页域会被 WAF 405（我们的当当脚本走移动端+App 域，不受影响），唯品会的 `shopping` 搜索接口容易被 TFS 人机验证拦截（我们的唯品会 SOP 默认给你绕开该接口的 `--spu-ids-file` 直连方案）。能换到家里宽带或手机热点（4G/5G 流量，属干净国内动态 IP）时，选品扩池会更顺。
+
+### 0.3 退出码速查与风控处置标准动作
+
+三个爬虫与验收工具共用以下退出码语义：
+
+| 退出码 | 含义 | 你必须执行的动作 |
+| --- | --- | --- |
+| `0` | 正常完成，达到目标条数（或 `--resume` 时已有条数已达标）；验收工具退出码 `0` 代表全部硬性核验 PASS | 运行 `verify_output.py` 复核，保存报告 |
+| `1` | 参数错误（如淘宝没加 `--attach-cdp` 被安全门槛拦下、唯品会缺登录态 Cookie、商品清单文件路径写错）；或验收工具发现数据质量问题（FAIL） | 看终端第一行中文错误提示修正参数；验收 FAIL 时禁止交付，把 CSV 和 `*_verify_report.json` 发给组长 |
+| `2` | **命中平台风控主动停止**（滑块 / `x5sec` / `RGV587` / `TFS` / WAF / 登录掉线）。已采集的部分已原子保存到 CSV | **当天立即停止**，不要换脚本立刻重试。打开浏览器看能否人工完成滑块或重新扫码登录；建议间隔数小时或隔天、确认国内 IP 后，在原命令末尾加 `--resume` 续跑 |
+| `3` | 未触发风控，但候选商品池的真实可见评论已采完（池耗尽），未达到 `--limit` 目标条数 | 已采数据真实有效且已存盘。先跑验收看实际采到多少条；按对应平台的「扩池方法」往清单文件里补充新商品 ID/链接，再加 `--resume` 继续采 |
+| `4` | **防误覆盖保护**：你指定的 `--out` 文件已存在且非空，但命令里既没加 `--resume` 也没加 `--overwrite`（或 `--resume` 的文件表头不是标准 38 列） | 想接着采加 `--resume`；想另存新批次换一个新 `--out` 文件名；确认不要旧数据了才加 `--overwrite` |
+
+**断点保存可靠性**：三个爬虫都是**每采完一页就原子写入 CSV**（先写 `.tmp` 再 `os.replace` 替换），所以中途断网、误关终端、电脑休眠都不会损坏已有 CSV，最多损失当前正在请求的这一页。重新执行命令加 `--resume` 即可自动跳过已有 `review_id` 继续采。
+
+### 0.4 三平台统一的 `--resume` 与 `--limit` 使用规则（非常重要）
+
+- **`--limit` 指的是 CSV 里最终要有的「累计总条数」（包含 `--resume` 恢复的旧行），不是「本次新采多少条」！**
+  - 例：文件已有 `300` 条，你想再新采 `300` 条让它变成 `600` 条 → 必须写 **`--limit 600 --resume`**。
+  - 如果写 `--limit 300 --resume`，脚本发现文件里已经有 300 条 ≥ 目标 300，会不发任何请求直接退出码 `0`（这是设计如此，不是坏了）。
+- **`--resume` 允许扩充商品池**：你可以往 `--seed-pids-file`（当当）/ `--spu-ids-file`（唯品会）/ `--items-file`（淘宝）里追加新的商品 ID 后加 `--resume` 运行：
+  - 老商品：已采的 `review_id` 自动去重跳过，接着往后翻页采；
+  - 新追加的商品：自动从第 1 页开始采。
+- **两种方式选一种，别混用**：
+  - **方式一（单文件累计续跑）**：一直用同一个 `--out`（如 `vip_total.csv`），每次把 `--limit` 往上加（3000 → 6000 → 10000 → 20000）并加 `--resume`。
+  - **方式二（多批次文件最后合并，推荐给分多天/多人收数据）**：每批用不同 `--out` 文件名（如 `vip_day1.csv`、`vip_day2.csv`），**不加 `--resume`**（每批之间商品池尽量错开），最后用 `verify_output.py --merge` 合并去重（见 0.8 节）。注意：**同一批商品池反复新开文件跑 `--limit 300`，由于平台默认排序稳定，会反复采到排序最靠前的那批相同评论**，合并去重后数量涨不动——所以方式二每批一定要换/扩新商品池，或者用方式一 `--resume` 接着往后翻页。
+
+---
+
+### 0.5 组员 A：当当标准流程（免登录，无需准备 Cookie）
+
+**原理一句话**：商品标题/价格/主图/类目/店铺来自移动端商品页 `product.m.dangdang.com`，评论来自官方 App 评论 JSON 接口 `api.dangdang.com/community/mobile/get_product_comment_list`（均匿名免登录）。评论字段含原生半星评分、精确到秒时间、真实下单 `sku_id`、原生点踩数 `review_dislike_count`（`total_useless_num`），`extra_json` 还存有自动好评数 `total_auto_count` 等判假强信号。
+
+**第 1 步：先跑 300 条自测（仓库自带实测种子 `dangdang_pids.txt`）**
+
+```bash
+python dangdang_crawler.py --seed-pids-file dangdang_pids.txt --keywords "" --max-products 11 --limit 300 --sleep 2.2 --out dd_300.csv
+python verify_output.py --csv dd_300.csv --platform dangdang --expect-rows 300
+```
+
+- 约 1~1.5 分钟跑完。看到验收 `PASS`（退出码 `0`）即说明本机网络与代码正常。
+- 如果隔了几天跑，商品默认排序下前 300 条可能和以前测试那批有重叠——同一台机器自测不要覆盖以前的测试文件，换 `--out dd_selftest2.csv`。
+
+**第 2 步：扩充商品池（目标 2 万条必读）**
+
+- **为什么必须扩池**：当当大量商品页面显示的「评论总数」里，超时未评的**系统自动好评（`total_auto_count`）**占了大头，真实用户正文可能只有几条。脚本已内置 `--min-page1-reviews 10`（App 接口第 1 页真实返回的用户评论不足 10 条的商品直接淘汰，不进轮询池）。所以你需要准备足够大的候选池，让脚本自己筛出真实评论充足的商品。
+- **准备候选池文件 `my_dd_pids.txt`**：一行一个纯数字 `pid`（**不要写注释文字**，文件名和每行格式参考仓库自带的 `dangdang_pids.txt`）。建议准备 **600~1500 个候选 `pid`**。
+- **两种获取新 `pid` 的方法**：
+  1. **手动浏览收集（最可控，品类搭配均匀）**：在手机浏览器或电脑浏览器打开 `http://search.m.dangdang.com/`，像普通顾客一样搜索具体实物品类词（如「全棉四件套」「收纳箱」「儿童积木」「电饭煲」「洗衣液」「保温杯」「休闲鞋」「猫粮」「洗发水」等，避开过于宽泛的词被图书占满），点进有销量的商品，复制地址栏 `pid=` 后面的数字。
+  2. **脚本关键词自动选品**：命令里保留 `--keywords`（如 `--keywords "四件套,洗衣液,零食坚果,儿童玩具,收纳箱,保温杯,电饭煲,抽纸"`），脚本按销量排序（`--sort-type sales_1`）搜索，并默认过滤图书（`is_publication='1'` 或类目 `01.` 开头；想看图书评论研究可显式加 `--include-books`）。关键词候选还要满足 `--min-review-count`（默认 40）和上面的真实评论第 1 页门槛才会入池。
+
+**第 3 步：分批跑 2 万条（推荐单文件累计 `--resume`）**
+
+```bash
+# 第 1 批（目标累计 5000 条；--max-products 控制本轮最多入池商品数，--max-pages-per-product 默认 40，这里调到 100）
+python dangdang_crawler.py --seed-pids-file my_dd_pids.txt --keywords "" --max-products 80 --max-pages-per-product 100 --limit 5000 --out dd_total.csv
+
+# 第 2 批（往 my_dd_pids.txt 补充新 pid 后，目标累计 10000；老商品已采空的会自动跳过重查一次确认后淘汰）
+python dangdang_crawler.py --seed-pids-file my_dd_pids.txt --keywords "" --max-products 160 --max-pages-per-product 100 --limit 10000 --resume --out dd_total.csv
+
+# 后续依次把 --limit 改为 15000、20000 并带 --resume；也可穿插 --keywords 让脚本自动补充搜索候选
+```
+
+- **耗时与安全**：纯评论请求约 1~1.5 小时量级（含选品入池校验约 2~3 小时），间隔保持 `>=2.0s`。虽然免登录，**也不要三个人在同一校园 IP 下同时猛跑当当**（同一出口 IP 频率叠加仍可能触发 WAF），最好各用各的网络（宿舍宽带/手机热点/家里）。
+
+---
+
+### 0.6 组员 B：唯品会标准流程（需登录，默认走真 `spuId` 直连避开搜索风控）
+
+**原理一句话**：唯品会评论接口 `queryBySpuId_for_pc` 只认真 `spuId`（19 位长数字，`69...` 开头的是 `goodsId/productId`，**不是** `spuId`！）。脚本逐行强制校验返回的 `spuIdStr == 请求的 spuId`，不一致直接丢弃（实测 0 行不一致），防止张冠李戴。
+
+**第 1 步：导出你的唯品会登录态（第一次运行或 Cookie 过期时做一次）**
+
+```bash
+python export_login_state.py --platform vip --out vip_login_state.json
+```
+
+- 会自动弹出一个独立的 Edge 窗口打开唯品会首页。你在里面点「登录」，用手机唯品会 App 扫码登录。
+- 脚本每 2 秒自动检测 `PASSPORT_ACCESS_TOKEN` Cookie，登录成功后再等 5 秒自动保存 `vip_login_state.json` 并关闭该专用窗口，终端显示 `[成功] 登录态已保存并校验通过`。全程不需要手动按 F12 复制 Cookie。
+- 下次再运行采集前如果间隔了很多天导致接口提示登录失效/非成功 `code`，重新跑一次上面这条导出命令即可。
+
+**第 2 步：先跑 300 条自测（用仓库自带的 `vip_spus.txt`，跳过易被拦的 `shopping` 搜索接口）**
+
+```bash
+python vip_crawler.py --state vip_login_state.json --spu-ids-file vip_spus.txt --limit 300 --sleep 3.0 --out vip_300.csv
+python verify_output.py --csv vip_300.csv --platform vip --expect-rows 300
+```
+
+- 正常情况下约 1~2 分钟跑完。若个别 SPU 的默认排序评论页数比测试时少导致总数未到 300（退出码 `3`），扩充 `spuId` 池后用 `--resume` 继续即可（见下一步）。
+
+**第 3 步：扩充真实 `spuId` 池（从 300 条到 2 万条的核心工作）**
+
+仓库自带的 16 个 `spuId` 只够几百到一千条量级，要采 **2 万条**必须准备**几百到一千个以上不同商品的真实 `spuId`**（覆盖尽量多的品牌与类目，评论多样性才好）。两种方式任选：
+
+- **方式 A：关键词自动两段式（推荐在家庭宽带 / 手机热点干净国内 IP 下用）**
+  不指定 `--spu-ids` 时，脚本自动走 `search/product/rank` 搜 `productId` → `module/list/v2` 批量换真 `spuId` 的正确两段式链路：
+
+  ```bash
+  python vip_crawler.py --state vip_login_state.json --keywords "连衣裙,羽绒服,卫衣,运动鞋,面膜,四件套,保温杯,零食坚果,箱包,洗护" --search-pages-per-kw 3 --limit 2000 --sleep 3.0 --out vip_kw_b1.csv
+  ```
+
+  若终端提示 `Captcha by TFS` / `code=11000`（退出码 `2`），说明当前 IP 的 `shopping` 搜索接口被人机验证保护——**立即停止，不要重试**，改用下面的方式 B，或换手机热点等干净 IP 再试。
+
+- **方式 B：校园 IP 也能用的手动收集真 `spuId` 方法（走正常网页浏览，零额外请求压力）**
+  1. 用你日常登录了唯品会的浏览器正常打开唯品会，搜索「连衣裙」「运动鞋」等词，点进商品详情页。
+  2. 往下滚动页面直到「商品评价 / 买家秀」区域加载出来（也可以点一下评论的第 2 页）。
+  3. 按键盘 `F12` 打开开发者工具，任选一种方法拿到**真实的 `spuId`**：
+     - **界面点击法**：切到 `网络 (Network)` 标签 → 筛选框输入 `queryBySpuId` → 点一下评论区翻页触发新请求 → 点击列表里出现的请求 → 在右侧「标头 (Headers)」的请求 URL 中找到参数 `spuId=` 后面那串约 19 位的数字，复制下来。
+     - **控制台复制法**：切到 `控制台 (Console)` 标签，粘贴下面这行代码并回车（原理：读取浏览器性能日志里**官方页面自己刚发过的评论请求 URL** 中的 `spuId` 参数，纯只读）：
+
+       ```javascript
+       performance.getEntriesByType('resource').map(e=>e.name).filter(u=>u.includes('queryBySpuId_for_pc')).map(u=>(u.match(/[?&]spuId=(\d+)/)||[])[1]).filter(Boolean)
+       ```
+
+       回车后会返回一个数字字符串数组，例如 `['1949291915255975936', ...]`，这些就是当前页真实评论接口使用的 `spuId`。把不重复的追加进你的 `my_vip_spus.txt`。
+  - **特别提醒**：**不要**把商品详情页网址 `https://detail.vip.com/detail-10020688-6922210675218713478.html` 里 `6922...` 那段当成 `spuId`——那是 `goodsId/productId`，拿它当 `spuId` 正是旧版代码串评论、触发风控的根源！
+  - 文件格式要求：`my_vip_spus.txt` **一行一个纯数字 `spuId`**（也支持逗号分隔），**不要写带数字的注释说明文字**。
+
+**第 4 步：分批跑 2 万条**
+
+```bash
+# 第 1 批
+python vip_crawler.py --state vip_login_state.json --spu-ids-file my_vip_spus.txt --limit 5000 --sleep 3.0 --out vip_total.csv
+
+# 往 my_vip_spus.txt 补充新收集的 spuId 后，续跑到累计 10000、15000、20000
+python vip_crawler.py --state vip_login_state.json --spu-ids-file my_vip_spus.txt --limit 10000 --sleep 3.0 --resume --out vip_total.csv
+```
+
+- **唯品会 `--resume` 为什么从第 1 页起重扫**：唯品会部分商品单页不满 20 条（实测有 5 条、3 条、2 条一页的情况），如果按「已有条数 ÷ 20」猜下一页会漏评论。所以续跑时从第 1 页开始翻，遇到已采过的 `review_id` 自动跳过（重扫历史页时不计入停滞退出计数），翻到没采过的页继续入库，保证一条不漏也不重复。
+- **间隔纪律**：任意两次接口请求间隔 `>=3.0s`（代码强制），命中一次 TFS 人机验证当天该 IP 即停手。
+
+---
+
+### 0.7 组员 C：淘宝/天猫标准流程（需登录，强制 `--attach-cdp` 连接真实浏览器）
+
+**为什么代码只允许 `--attach-cdp`（已实测验证的安全硬门槛，勿绕过）**：
+- 实验 1：纯 Python `requests` 调 mtop 评论接口，前 7 页正常，**第 8 页返回 `punish/x5sec` 并连带把浏览器里的淘宝账号强制登出**（Python 的 TLS 指纹与真实浏览器不同）。
+- 实验 2：在新开的干净 Edge 目录里只注入登录 Cookie（不带 `--attach-cdp` 的独立模式），商品元数据能打开，但评论接口**第 1 次请求就返回 `RGV587_ERROR::SM`**——因为全新浏览器缺少老号日常浏览积累的风控设备 Cookie（`isg`/`tfstk`/`cna` 等）与本地环境信任。
+- 实验 3（唯一稳定成功的路径）：**连接你自己手动登录的真实 Edge（`--attach-cdp`），在商品详情页内用 `<script>` 发官方 JSONP**（原生浏览器 TLS/HTTP2 指纹、页面 Referer、浏览器实时 `_m_h5_tk` 签名、完整设备 Cookie），配合 `--sleep 19` 和 `62s ≤ 3 次` 配额，实测连续请求全部 `SUCCESS` 跑通 300 条。代码已默认禁用另外两种高危模式，按下面步骤做即可。
+
+**第 1 步：用专用 CDP 模式启动 Edge 并登录淘宝**
+
+1. 用 `Win + R` 或打开「命令提示符 (CMD)」执行下面这条命令（如果你日常 Edge 已打开也没关系，因为这里指定了**独立的 `--user-data-dir` 目录**，会作为独立进程启动，不影响你平时的浏览器）：
+
+   **CMD（命令提示符）复制这一行：**
+   ```bat
+   start "" "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --remote-debugging-port=9222 --user-data-dir="%USERPROFILE%\ecom_tb_cdp_profile" "https://www.taobao.com/"
+   ```
+
+   **PowerShell 复制这一行（二选一即可）：**
+   ```powershell
+   & "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --remote-debugging-port=9222 --user-data-dir="$env:USERPROFILE\ecom_tb_cdp_profile" "https://www.taobao.com/"
+   ```
+
+   （若提示找不到路径，去 `C:\Program Files\Microsoft\Edge\Application\msedge.exe` 检查你的 Edge 是否装在无 `(x86)` 的目录，替换引号内路径即可。）
+
+2. **检查 CDP 端口是否生效**：在这个刚打开的 Edge 窗口里新建一个标签页，地址栏输入 `http://127.0.0.1:9222/json/version` 回车。能看到一大段 JSON（含 `"Browser": "Edg/..."`）说明端口正常。如果显示「无法访问此网站」，先把这个专用 Edge 窗口关掉，并检查任务管理器里有没有残留的该 profile 进程，然后重新执行第 1 步命令。
+3. 在这个窗口里点击淘宝左上角「亲，请登录」，**用手机淘宝 App 扫码登录**。确认淘宝首页右上角显示出你的淘宝昵称。
+4. **简单预热**：手动在页面里随便搜索「咖啡」「收纳盒」并点开 2~3 个商品页面停留十几秒，让浏览器有正常浏览轨迹。登录窗口保持开着（采集期间**不要关闭这个窗口**）。
+
+**第 2 步：跑 300 条自测（仓库自带商品清单 `taobao_items.txt`）**
+
+```bash
+python taobao_crawler.py --mode browser --attach-cdp http://127.0.0.1:9222 --items-file taobao_items.txt --limit 300 --sleep 19 --meta-html-dir meta_cache --out tb_300.csv
+```
+
+- 约 **5~8 分钟**（因为每次评论接口调用间隔 ≥19 秒，这是为了保护你账号故意压慢的，**绝对不要调低**）。
+- 脚本在采集期间会复用窗口里的一个商品标签页顺序打开商品（天猫会自动跳 `detail.tmall.com`，脚本已兼容），请不要在那个标签页里手动乱点其他网址。爬虫结束时**只断开脚本连接，不会关闭你的浏览器窗口，也不会让你掉线**。
+- 跑完后验收：
+  - 若行数正好 300：`python verify_output.py --csv tb_300.csv --platform taobao --expect-rows 300`
+  - 若商品评论排序波动导致退出码 `3` 差几条没满 300：先跑 `python verify_output.py --csv tb_300.csv --platform taobao --min-rows 280` 确认数据质量合格，然后往 `taobao_items.txt` 里多放几个新商品链接，用 `--resume --limit 300` 补满。
+
+**第 3 步：准备大批量商品链接池 `my_tb_items.txt`（2 万条建议 100~200 个商品）**
+
+- 在这个已登录的 Edge 窗口（或你自己日常已登录淘宝的浏览器）里，像正常购物一样逛淘宝/天猫搜索与类目页，挑选**有真实买家秀、评论数较多、不同店铺/不同品类**的商品。
+- 复制**浏览器地址栏里的完整链接**（形如 `https://item.taobao.com/item.htm?id=123456789012` 或 `https://detail.tmall.com/item.htm?id=...`）或纯数字商品 `id`。
+- **不要直接复制淘口令（如 `￥xxxx￥`）或 `m.tb.cn` 短链**：淘口令解析不出 ID；短链先在浏览器里打开等它跳转成带 `id=` 的长链接后再复制。
+- 写入 `my_tb_items.txt`，**一行一个链接或纯数字 ID**（不要写注释文字）。默认单商品最多采 30 页（600 条），下面的命令把 `--max-pages-per-item` 设为硬上限 `50`（1000 条/商品），因此 **80~150 个评论较丰富的商品足以支撑 2 万条**；为了研究样本多样性，建议准备 100~200 个跨店铺商品。
+
+**第 4 步：分 3~4 天采满 2 万条（保护账号的核心安排）**
+
+不要试图单账号一天连续冲 2 万条（约 1000 次 mtop 调用，即使间隔 19s 也很容易被风控盯上）。按 **3~4 天**分摊，每天 5000~6000 条：
+
+```bash
+# 第 1 天：目标累计 5000 条（约 250 页，含限速与商品页加载预计 2~2.5 小时）
+python taobao_crawler.py --mode browser --attach-cdp http://127.0.0.1:9222 --items-file my_tb_items.txt --limit 5000 --sleep 19 --max-pages-per-item 50 --meta-html-dir meta_cache --out tb_total.csv
+
+# 第 2 天：确认仍是同一窗口登录态且 IP 为国内后，目标累计 11000（若中途关过 CDP 窗口，重新执行第 1 步启动命令并确认登录即可，--resume 靠 CSV 恢复数据）
+python taobao_crawler.py --mode browser --attach-cdp http://127.0.0.1:9222 --items-file my_tb_items.txt --limit 11000 --sleep 19 --max-pages-per-item 50 --meta-html-dir meta_cache --resume --out tb_total.csv
+
+# 第 3 天：目标累计 16500（把 --limit 改为 16500，其余不变，带 --resume）
+
+# 第 4 天：目标累计 20000（把 --limit 改为 20000，其余不变，带 --resume）
+```
+
+- **`--meta-html-dir meta_cache` 的好处**：第一次打开某商品页时自动把 HTML 存到 `meta_cache/tb_meta_<商品ID>.html`；之后续跑或跨天补采同一商品时直接读本地缓存，**不再重复打开商品页**，既快又减少页面访问频率。缓存里的价格是首次抓取时点的价格快照；如果你希望跨周采集时刷新价格快照，删掉 `meta_cache` 里对应的 `tb_meta_<商品ID>.html` 即可。
+- **中途触发滑块或掉线（退出码 `2`）怎么办**：
+  1. 脚本已经自动把已采数据写入 `tb_total.csv` 并保留浏览器标签页，**不会退出关你浏览器**。
+  2. 切到那个 Edge 窗口，如果当前页或弹窗有滑块拼图，**手动滑一下**；如果跳到了登录页，**重新扫码登录**。
+  3. 不要马上重跑！休息几十分钟到几小时（若频繁触发就隔天再跑），确认网络仍是国内 IP 后，重新执行**当天那条带 `--resume` 的命令**，即可接着断点继续采。
+  4. 如果 `--resume` 时你又往 `my_tb_items.txt` 里加了新商品链接，完全支持：老商品按已采条数推算下一页，新商品从第 1 页开始采。
+
+---
+
+### 0.8 验收、多批次合并与交付组长（三人通用收尾流程）
+
+**1. 数据验收（每次交付前必跑，几秒内完成）**
+
+`verify_output.py` 会对 CSV 做以下**硬性检查**（任一不过即判 `FAIL`、退出码 `1`）：
+- 38 列 `FIELDS` 名称与顺序逐字一致，`platform` 与指定平台一致；
+- 三核心 100%：标题非空非 `NA`、价格为有限正数、商品图（`spu_image_urls` 或 `sku_image_urls`）为非空合法 `http(s)` URL 数组；
+- **商品图与买家秀图 0 混用**：每一行的商品图集合与该行的 `review_image_urls` 买家秀图集合交集必须为 `0`；`review_image_urls` 必须是 JSON 数组（无图为 `"[]"`）；
+- `review_id` 与 `record_id` 非 `NA` 且全表唯一（杜绝拿重复评论凑数）；
+- `review_date` 全部为合法 `YYYY-MM-DD`；`review_time` 全部为 `HH:MM:SS` 或 `NA`（不允许拿日期冒充时分秒）；
+- `truth_label` 全部为 `NA`（防止把未标注数据误标或伪造标签）；
+- `user_id` 为 `"NA"` 或 16 位小写十六进制加盐哈希（防止明文用户 ID 外泄）；
+- `extra_json` 等 JSON 列可正常解析。
+
+**注意区分「验收 FAIL」与「正常字段缺失」**：上面检查的是真实性、结构与安全契约。而像唯品会 `spu_review_count`（计数接口需签名，平台不给未签名总数）、淘宝 `review_time`（接口只给到日）、唯品会/淘宝 `review_dislike_count`（接口不返回点踩总数）等为 `NA` 属于**平台客观不提供**，验收报告里会列出填充率供参考，**不会因此判 FAIL**（逐字段原因见第 6 节）。
+
+验收命令：
+
+```bash
+# 验收单次测试 300 条（精确行数）
+python verify_output.py --csv dd_300.csv --platform dangdang --expect-rows 300
+
+# 验收大批量（比如要求至少 2 万条，超过也可以）
+python verify_output.py --csv tb_total.csv --platform taobao --min-rows 20000
+```
+
+终端会打印逐项 `[OK]` 或 `[FAIL]` 和 `总判定：PASS / FAIL`，同时在同目录生成 `<文件名>_verify_report.json`。
+
+**2. 多批次文件合并去重（如果你用了「每天一个 CSV」的方式）**
+
+```bash
+# 例：当当把三批文件合并（自动按 review_id 去重、重算样本内 SKU 计数、再自动跑全套验收）
+python verify_output.py --merge dd_b1.csv dd_b2.csv dd_b3.csv --out dd_final_20000.csv --platform dangdang --min-rows 20000
+```
+
+- 合并后的 CSV 仍是标准 38 列、UTF-8-SIG 编码。
+- 若合并去重后总行数少于 `--min-rows`（退出码 `1`，原因是 `row_count_min` 未达标而不是数据造假），说明几个批次的商品池重叠较多、重复评论被剔除了——这时只需针对**新商品池**再补采一批加入 `--merge` 列表重新合并即可。
+- `--merge` 的输出文件 `--out` 不能和任何一个输入文件同名（防止自我覆盖），输出已存在时需加 `--overwrite` 才会覆盖。
+
+**3. 交什么给组长（重要）**
+
+每人把自己平台最终合格的数据通过**课程组指定的内部渠道（微信群文件 / QQ / 邮箱 / 课程平台，不要传到公开 GitHub）**发给组长，共 2~3 个文件：
+
+1. `xxx.csv`（原始采集结果或合并去重后的结果，**绝不经过 Excel 另存**）；
+2. `xxx_verify_report.json`（由 `verify_output.py` 生成，里面包含逐项核验结论与 38 列填充率）；
+3. （可选附上）`xxx_stats.json`（爬虫自动生成的运行统计，含请求次数、耗时、丢弃行数等溯源信息）。
+
+**组长快速复核方法**（拿到 3 个平台的 CSV 后，在任意目录对各自文件运行下面三条命令，每条几秒钟出结果）：
+
+```bash
+python verify_output.py --csv dd_final.csv --platform dangdang --min-rows 20000
+python verify_output.py --csv vip_final.csv --platform vip --min-rows 20000
+python verify_output.py --csv tb_final.csv --platform taobao --min-rows 20000
+```
+
+三条都显示 `PASS` 且退出码为 `0`，即可确认三份数据**格式完全统一（38 列逐字一致）、商品标题/价格/商品图 100% 齐全、商品图与买家秀图无混用、无重复评论、`truth_label` 全部待标（NA）、无伪造标签**，可直接进入后续文本挖掘与「商品图与文不符」多模态判假流程。
+
+---
+
+
 ## 1. 本次实测结果速览（三平台各 300 条，全部真实爬取）
 
 | 指标 | 当当 (`dangdang`) | 唯品会 (`vip`) | 淘宝 (`taobao`) |
@@ -43,7 +349,7 @@
 1. **代理环境变量劫持（已解决）**：运行沙箱设置了 `HTTP_PROXY` / `HTTPS_PROXY`（指向本地转发端口），Python `requests` 默认 `trust_env=True` 会走该代理；若代理落地在海外（实测海外落地 IP 访问淘宝会返回 `RGV587_ERROR::SM` 并跳 `login.jhtml?from=sm`），第一请求就风控。**三份代码的直连请求现已全部强制 `session.trust_env = False` 国内直连**（淘宝默认 `--mode browser` 走浏览器自身网络栈发请求）。但注意：**如果 Clash 开了 TUN 模式（虚拟网卡全局接管）**，`trust_env=False` 也挡不住流量被路由到海外！爬国内电商请务必关闭 TUN，或切「规则/直连」模式并确认浏览器落地 IP 在中国大陆。
 2. **淘宝风控根因（TLS 指纹 + 评论接口风控）**：
    - 纯 Python `requests` 直连调 `mtop.taobao.rate.detaillist.get/6.0`：新登录账号前 7 页（140 条）全部成功，**第 8 次请求返回 `punish/x5sec` 处罚页**，并连带使浏览器中的淘宝会话被强制登出。根因是 **CPython/OpenSSL 的 TLS 指纹与真实浏览器不同**，连续调用后被 mtop 识别为非浏览器客户端。命中后立即按纪律停止、请用户重新登录，绝不硬刚重试。
-   - **当前解决方案（已实测跑通 300 条，0 次风控）**：默认 `--mode browser` 把评论请求放回**真实有头浏览器的商品详情页内**，用官方 `<script>` JSONP 调用 `mtop.taobao.rate.detaillist.get/6.0`（浏览器原生 TLS/HTTP2 指纹 + 当前商品页 Referer + 浏览器实时 `_m_h5_tk` 签名 + 实时 Cookie），商品元数据直接读同一商品页 HTML 内嵌 hydration JSON `loaderData.home.data.res`（标题、SKU 价格表 `skuCore.sku2info`、规格图 `skuBase.props`、店铺星级与 DSR、发货地 `deliveryFromAddr`、主图 `item.images`），**全程不调用容易触发处罚的商详 `pcdetail.data.get` API，也不抓显示「访问异常提示」的 PC 评论区 DOM**（实测页面中部评论组件显示「访问异常」不影响内嵌商品 JSON 与 JSONP 评论接口正常返回）。
+   - **当前解决方案（已实测跑通 300 条，0 次风控）**：默认 `--mode browser`（配合强制的 `--attach-cdp`）把评论请求放回**真实有头浏览器的商品详情页内**，用官方 `<script>` JSONP 调用 `mtop.taobao.rate.detaillist.get/6.0`（浏览器原生 TLS/HTTP2 指纹 + 当前商品页 Referer + 浏览器实时 `_m_h5_tk` 签名 + 实时 Cookie），商品元数据直接读同一商品页 HTML 内嵌 hydration JSON `loaderData.home.data.res`（标题、SKU 价格表 `skuCore.sku2info`、规格图 `skuBase.props`、店铺星级与 DSR、发货地 `deliveryFromAddr`、主图 `item.images`），**全程不调用容易触发处罚的商详 `pcdetail.data.get` API，也不抓显示「访问异常提示」的 PC 评论区 DOM**（实测页面中部评论组件显示「访问异常」不影响内嵌商品 JSON 与 JSONP 评论接口正常返回）。
    - **严格限速与配额保护**：任意两次调用最小间隔默认 `19s`（硬下限 `SAFE_MIN_SLEEP=18.0s`，只能调高）且 **62 秒滑动窗口最多 3 次请求**；`TOKEN_EXOIRED`/`TOKEN_EMPTY` 最多间隔重签 1 次；一旦命中 `RGV587`/`punish`/`x5sec`/`USER_VALIDATE` 或页面跳转 `login.taobao.com`/`_____tmd_____` 立即抛 `RiskBlocked`（退出码 2），绝不自动重试。
    - **断点续跑**：若运行途中账号被风控或掉线，脚本立即停止并保留已写 CSV。你在浏览器里重新登录或手动完成验证后，加 `--resume` 重新执行相同命令即可按各商品已采条数推算起始页继续采集，`review_id` 全局去重。
 3. **唯品会风控根因（旧代码 Bug + 教育网 IP 信誉叠加）**：
@@ -53,90 +359,106 @@
      - **关键词自动两段式模式**（默认 `--keywords`，适合干净国内住宅宽带 IP）：搜索 → `module/list/v2` 换真 `spuId` → 拉评论；
      - **`--spu-ids` / `--spu-ids-file` 直连模式**（本次 300 条实测采用）：传入已知真实 `spuId`，**完全跳过被 TFS 人机验证拦截的 `shopping` 接口**，只采评论接口，安全间隔 ≥3.0s，跨 SPU 轮询翻页（部分 SPU 首页不足 20 条），约 1 分钟稳定跑完 300 条、0 风控。
 
-## 3. 如何准备登录态与浏览器连接
+## 3. 如何准备登录态与浏览器连接（简明版，详细逐步说明见第 0 节 SOP）
 
-- **当当**：无需任何准备，直接运行。
-- **唯品会**：需要含 `PASSPORT_ACCESS_TOKEN` 和 `mars_cid` 的 Playwright `storage_state` JSON（通过 `--state` 传入；代码只提取 `vip.com` 域 Cookie 并强制 `trust_env=False`）。
-- **淘宝**：推荐用 `--attach-cdp` 连接一个你**已手动登录好淘宝**的浏览器窗口（浏览器原生指纹最稳，万一遇验证可直接在窗口里手动处理）：
+- **当当**：无需登录、无需 Cookie，直接运行。
+- **唯品会**：需 `--state` 指向含 `.vip.com` 登录 Cookie（必须有 `PASSPORT_ACCESS_TOKEN`）的 Playwright `storage_state` JSON。
+  **一键导出方法（推荐）**：直接运行 `python export_login_state.py --platform vip --out vip_login_state.json`，在弹出的专用 Edge 窗口扫码登录即可自动生成并校验该文件（代码只提取 `vip.com` 域 Cookie 并强制 `trust_env=False` 国内直连）。
+- **淘宝**：**必须**使用 `--mode browser --attach-cdp http://127.0.0.1:9222` 连接你**已手动登录好淘宝**的 Edge 窗口（默认安全门槛禁止非 CDP 注入 Cookie 与纯 Python 模式，原因见 0.7 节实测证据）：
 
-**CMD（命令提示符）启动命令：**
+**CMD（命令提示符）启动专用 Edge：**
 ```bat
-start "" "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --remote-debugging-port=9222 --user-data-dir="%TEMP%\ecom_edge_cdp_profile" https://login.taobao.com/
+start "" "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --remote-debugging-port=9222 --user-data-dir="%USERPROFILE%\ecom_tb_cdp_profile" https://www.taobao.com/
 ```
 
-**PowerShell 启动命令：**
+**PowerShell 启动专用 Edge：**
 ```powershell
-Start-Process "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" -ArgumentList '--remote-debugging-port=9222', "--user-data-dir=$env:TEMP\ecom_edge_cdp_profile", 'https://login.taobao.com/'
+& "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --remote-debugging-port=9222 --user-data-dir="$env:USERPROFILE\ecom_tb_cdp_profile" "https://www.taobao.com/"
 ```
 
-（若你的 Edge 装在 `C:\Program Files\Microsoft\Edge\Application\msedge.exe`，请相应替换路径。）在该窗口手动登录淘宝（扫码即可），确认右上角显示你的昵称后，用 `--attach-cdp http://127.0.0.1:9222` 运行淘宝脚本。爬虫结束时**只断开 CDP 连接（`close_pages=False`），不关闭你的浏览器窗口和登录态**。
+（若你的 Edge 装在 `C:\Program Files\Microsoft\Edge\Application\msedge.exe`，请相应替换路径。）在该窗口扫码登录淘宝、确认右上角显示你的昵称后，再运行淘宝脚本。爬虫结束时**只断开 CDP 连接（不关闭你的浏览器窗口和登录态）**。期间若掉线或遇滑块，在该窗口手动处理后加 `--resume` 续跑。
 
-导出 `storage_state.json`（唯品会 `--state` 与淘宝独立浏览器模式备用）的最小代码：
-
-```python
-from playwright.sync_api import sync_playwright
-with sync_playwright() as p:
-    b = p.chromium.launch(channel='msedge', headless=False, args=['--disable-blink-features=AutomationControlled'])
-    ctx = b.new_context(locale='zh-CN')
-    ctx.new_page().goto('https://login.taobao.com/')
-    ctx.new_page().goto('https://www.vip.com/')
-    input('在两个标签页分别登录淘宝和唯品会，确认登录成功后回到终端按回车 > ')
-    ctx.storage_state(path='login_live_state.json')   # 切勿上传 GitHub（已被 .gitignore 排除）
-    b.close()
-```
-
-## 4. 安装依赖与运行命令
+## 4. 安装依赖、参数说明与运行命令
 
 ```bash
-pip install -r requirements.txt
-# 代码优先调用系统自带 msedge.exe（channel='msedge'）；若系统无 Edge 可执行 playwright install chromium
+pip install -r requirements.txt -i https://pypi.org/simple
+# Windows 代码优先调用系统自带 msedge.exe；若系统无 Edge 可执行 python -m playwright install chromium
 ```
 
-> 依赖说明：`requests` 用于国内直连，`beautifulsoup4` + `lxml` 解析 HTML/PHP 数组，`playwright` 用于浏览器内 JSONP、页面内嵌 JSON 提取和登录态导出。
+> 依赖说明：`requests` 用于国内直连，`beautifulsoup4` + `lxml` 解析 HTML，`playwright` 用于浏览器内 JSONP、页面内嵌 JSON 提取和扫码登录态导出。
 
-### 4.1 当当（免登录，移动端链路，默认 300 条）
+**仓库文件清单**：
+
+| 文件 | 作用 |
+| --- | --- |
+| `dangdang_crawler.py` | 当当爬虫（免登录，移动端商品页 + App 评论 JSON 接口） |
+| `vip_crawler.py` | 唯品会爬虫（需 `--state`，真 `spuId` 直连或关键词两段式，逐行强校验 SPU 一致） |
+| `taobao_crawler.py` | 淘宝/天猫爬虫（需 `--attach-cdp`，商品页内嵌 JSON + 浏览器内 JSONP） |
+| `export_login_state.py` | 扫码登录自动导出 `storage_state` 工具（主要用于唯品会） |
+| `verify_output.py` | 38 列数据硬性验收 + 多批次合并去重工具（仅标准库，退出码明确） |
+| `dangdang_pids.txt` | 已实测有充足真实评论的当当非图书种子 `pid` 清单（11 个） |
+| `vip_spus.txt` | 已实测的真实唯品会 `spuId` 清单（16 个，开箱自测用） |
+| `taobao_items.txt` | 已实测的淘宝商品链接清单（4 个，开箱自测用） |
+| `requirements.txt` / `.gitignore` | 依赖清单 / 防登录态与数据 CSV 误入库规则 |
+
+**通用文件参数**：当当 `--seed-pids-file`、唯品会 `--spu-ids-file`、淘宝 `--items-file` 均支持一行一个 ID/链接（或逗号分隔）读取清单文件。显式传入清单文件时**不再混入代码内置默认种子**，避免清单里只有你要的商品却混入了默认商品。清单文件里请只写纯数字 ID 或完整商品链接，不要写带数字的注释行。
+
+### 4.1 当当（免登录，默认 300 条）
 
 ```bash
-# 默认已内置实测真实评论充足的非图书实物种子 pid（家纺/零食/消毒液/磁力片玩具等），商品元数据取移动端页、评论取官方 App JSON 接口
-python dangdang_crawler.py --limit 300 --out dd_300.csv
+# 开箱自测（用自带种子清单，纯非图书实物）
+python dangdang_crawler.py --seed-pids-file dangdang_pids.txt --keywords "" --max-products 11 --limit 300 --out dd_300.csv
 
-# 显式指定非图书种子 pid（--keywords "" 表示跳过搜索，只用指定种子，保证纯实物品类与店铺可控）
-python dangdang_crawler.py --seed-pids 1309821137,1364193367,1438138285,1322754872,1477608567,1218675086,1218673686,1218836186,1358395530,1499520450 --keywords "" --max-products 10 --limit 300 --out dd_300.csv
+# 不传任何种子参数时，默认用内置种子 + 默认品类关键词（自动过滤图书，除非加 --include-books）
+python dangdang_crawler.py --limit 300 --out dd_default.csv
 
-# 如需包含图书评论（例如专门研究图书评论虚假），加 --include-books 并配置关键词
-python dangdang_crawler.py --include-books --keywords 三体,活着,百年孤独 --limit 300 --out dd_books.csv
+# 大批量：扩充清单后 --resume 累计续跑（注意 --limit 为累计总条数）
+python dangdang_crawler.py --seed-pids-file my_dd_pids.txt --keywords "" --max-products 150 --max-pages-per-product 100 --limit 10000 --resume --out dd_total.csv
 
-# 调安全间隔（--sleep 只能 >= 2.0 秒，调低也会被强制抬回 2.0）
-python dangdang_crawler.py --sleep 2.5 --limit 300 --out dd_300.csv
+# 如需研究图书评论虚假，加 --include-books 并配置关键词（输出到新文件）
+python dangdang_crawler.py --include-books --keywords 三体,活着 --limit 300 --out dd_books.csv
 ```
 
-### 4.2 唯品会（需 `--state`，双模式，默认 300 条）
+### 4.2 唯品会（需 `--state`，默认 300 条）
 
 ```bash
-# 方式 A（关键词自动两段式 productId->spuId，推荐在干净国内住宅宽带 IP 下使用）
-python vip_crawler.py --state login_live_state.json --keywords 连衣裙,运动鞋,面膜,保温杯 --limit 300 --out vip_300.csv
+# 首次先扫码导出登录态
+python export_login_state.py --platform vip --out vip_login_state.json
 
-# 方式 B（已知真实 spuId 直连模式：跳过被 TFS 重点防护的 shopping 搜索/module 接口，TFS 敏感 IP 下最稳，本次实测使用）
-python vip_crawler.py --state login_live_state.json --spu-ids 1949291915255975936,2041334225242222593,4779804266544652289,2171938547546787841,2990467858023825432,1312595363625275435,8090794301085220864,2887729481984864310 --limit 300 --out vip_300.csv
+# 方式 A（真 spuId 直连模式，跳过 campus IP 易触发 TFS 的 shopping 接口，本次实测采用）
+python vip_crawler.py --state vip_login_state.json --spu-ids-file vip_spus.txt --limit 300 --out vip_300.csv
 
-# 也可把一批真实 spuId 一行一个或逗号分隔写入 spus.txt 后传 --spu-ids-file spus.txt
-python vip_crawler.py --state login_live_state.json --spu-ids-file spus.txt --limit 300 --out vip_300.csv
+# 方式 B（关键词自动两段式 productId -> module/list/v2 真 spuId，推荐在干净国内住宅宽带/手机热点 IP 下使用）
+python vip_crawler.py --state vip_login_state.json --keywords 连衣裙,运动鞋,面膜 --limit 300 --out vip_kw_300.csv
+
+# 大批量累计续跑（从第 1 页重扫自动跳过已采 review_id）
+python vip_crawler.py --state vip_login_state.json --spu-ids-file my_vip_spus.txt --limit 5000 --resume --out vip_total.csv
 ```
 
-### 4.3 淘宝（需登录，默认浏览器页面内 JSONP 模式，默认 300 条）
+### 4.3 淘宝（需登录，强制浏览器内 JSONP + `--attach-cdp`）
 
 ```bash
-# 推荐：连接已通过 --remote-debugging-port=9222 启动并登录了淘宝的 Edge 窗口（商品元数据实时解析各商品页内嵌 JSON）
-python taobao_crawler.py --mode browser --attach-cdp http://127.0.0.1:9222 --items 891644124146,666640816810,730344766230,736750577642 --limit 300 --sleep 19 --out tb_300.csv
+# 先按第 3 节命令启动带 --remote-debugging-port=9222 的 Edge 并在窗口内扫码登录淘宝
+# 开箱自测（用自带商品清单，约 5~8 分钟，间隔 19s）
+python taobao_crawler.py --mode browser --attach-cdp http://127.0.0.1:9222 --items-file taobao_items.txt --limit 300 --sleep 19 --meta-html-dir meta_cache --out tb_300.csv
 
-# 若途中触发滑块/掉线（退出码 2，已保存断点）：在浏览器手动完成验证或重登后，原命令加 --resume 续跑
-python taobao_crawler.py --mode browser --attach-cdp http://127.0.0.1:9222 --items 891644124146,666640816810,730344766230,736750577642 --limit 300 --sleep 19 --resume --out tb_300.csv
-
-# 不传 --attach-cdp 时，脚本启动独立持久化 Edge 窗口并注入 --state 中的淘宝 cookie
-python taobao_crawler.py --mode browser --state login_live_state.json --limit 300 --out tb_300.csv
+# 若途中触发滑块/掉线（退出码 2，已自动保存断点）：在该浏览器窗口手动完成滑块/重新登录，冷却后执行带 --resume 的原命令（扩大 --limit 为累计目标）
+python taobao_crawler.py --mode browser --attach-cdp http://127.0.0.1:9222 --items-file my_tb_items.txt --limit 600 --sleep 19 --max-pages-per-item 50 --meta-html-dir meta_cache --resume --out tb_total.csv
 ```
 
-**退出码约定（三平台一致）**：`0` = 达到目标条数正常完成；`2` = 命中风控/滑块/TFS/WAF/登录态失效主动停止（已保留断点数据，未做任何绕过或重试硬刚）；`3` = 未触发风控但可采评论页耗尽，未达到目标条数（已采部分仍会写入 CSV 与 stats）。
+> **关于 `--allow-unsafe-mode`**：代码默认拦截「非 `--attach-cdp` 的独立浏览器 Cookie 注入模式」和「`--mode python` 纯 Python mtop 模式」，因为这两种方式在本轮实测中分别触发了 `RGV587` 和第 8 页 `x5sec`（并连带踢掉账号登录）。普通组员**不需要也不应该**使用此开关；它仅为后续学术研究做对照实验保留。
+
+### 4.4 数据验收与多批次合并命令
+
+```bash
+# 单文件验收
+python verify_output.py --csv dd_300.csv --platform dangdang --expect-rows 300
+
+# 多批次合并去重（按 review_id 全局去重，自动重算样本内 SKU 计数并自动验收）
+python verify_output.py --merge part1.csv part2.csv part3.csv --out merged.csv --platform dangdang --min-rows 20000
+```
+
+**退出码约定（完整说明与处置动作见 0.3 节）**：`0` = 正常完成达到目标（验收 `PASS`）；`1` = 参数错误/安全门槛拦截（或验收 `FAIL`）；`2` = 命中风控/滑块/TFS/WAF/登录态失效主动停止（已原子保存断点，绝不自动重试绕过）；`3` = 未触发风控但商品池真实可见评论耗尽未达目标条数（已采数据有效保存）；`4` = 输出文件已存在且未指定 `--resume`/`--overwrite` 拒绝覆盖（保护已有成果不被误清空）。
 
 ## 5. 关于「判断商品图与文不符 + 其它虚假信息」特别有用的原生字段
 
@@ -204,15 +526,17 @@ python taobao_crawler.py --mode browser --state login_live_state.json --limit 30
 - **唯品会 `NA` 与偏低列**：`spu_review_count` 为 `NA` 是因为 `queryBySpuId_for_pc` 返回纯列表不含 `total`，独立计数接口 `getCountBySpuId` 要求额外 API 签名（未签名请求返回 `HTTP 203 / code 11001: API signature must not be empty`），我们坚持不伪造签名、不绕过签名验证，故记 `NA`；`ship_from` 因唯品会自营仓配评论接口无商家发货地字段；`shop_star` 因接口返回的 `pointVal` 实测恒为 0 并非真实店铺星级，不冒用；`appended_text` 填充 0.0%（主评论列表接口未下发追评正文字段）；`merchant_reply` 填充 10.7%（客观商家回复率）；`review_rating` 非 `NA` 297/300（99.0%）（个别评论 `satisfiedStatus` 为空或不在映射枚举内，如实记 `NA`，绝不默认填 5 分）。
 - **淘宝 `NA` 与偏低列**：`review_time` 为 `NA` 是因为接口 `feedbackDate` 只有年月日、`createTime` 为「M月D日」，均无时分秒，统一记 `NA` 而不拿日期冒充；`reviewer_location` 填充 0.0%（本批响应未下发 `address` 字段）；`original_price` 填充 0.0%（`priceVO` 本批未给出独立划线价，现价与 SKU 价 100% 准确）；`sku_id` 填充 66.3%（部分历史/默认规格评论接口本身不带 `skuId`，价格回退取 `priceVO` 商品价）；`appended_text` 填充 1.3%、`merchant_reply` 填充 7.3% 均为追评与商家回复的客观稀疏比例。所有缺失列原因也已写入每次运行自动生成的 `*_stats.json` 的 `missing_reasons` 字段。
 
-## 7. 六人分工长期采集（每人 2 万条）的速率估算与建议
+## 7. 长期采集（每人 2 万条）的安全速率估算与排期建议
 
-以下为当前安全限速下的**保守理论耗时**，全程未为了提速而压缩间隔：
+以下为当前安全限速下的**保守实测推算**（全程未压缩安全间隔）：
 
-| 平台 | 单次间隔与配额纪律 | 单页评论量 | 纯请求耗时估算（2 万条） | 关键瓶颈与实战建议 |
+| 平台 | 单次间隔与配额纪律（代码写死下限） | 单页评论量 | 纯请求耗时估算（2 万条） | 关键瓶颈与实战建议 |
 | --- | --- | --- | --- | --- |
-| 当当 | 间隔 ≥2.0s（代码强制下限，跨 SPU 轮询） | 20 条/页（App 接口 `page_size=20`） | 约 1000 页 × 2.2s ≈ **37 分钟纯评论请求**（含商品页校验与选品池构建约 **1~1.5 小时**） | 瓶颈不是翻页接口，而是**找到非自动真实评论充足的商品**：当当评论总数常由 `total_auto_count` 自动好评注水（很多百货商品 95% 以上是自动好评、真实可见评论为 0~3 条）。因此选品阶段务必用 App 接口实测候选 SPU 第 1 页真实返回条数（`review_list` 非空且接近 20），准备 **300~800 个真实评论≥40 条的实物候选 pid**，分批 `--seed-pids` 采集并全局按 `review_id` 合并去重。移动端/App 匿名免登录，但 **6 人切勿在同一校园共享 IP 下同时跑**（等同于 6 倍速率冲击同一出口 IP，会集体触发 WAF），应各自在家庭宽带/手机热点等不同国内 IP 下采集 |
-| 唯品会 | 间隔 ≥3.0s（代码强制下限，跨 SPU 轮询） | `pageSize=20`（部分 SPU 页不满） | 约 1200~1600 请求 × 3.2s ≈ **1.5~2 小时** | 瓶颈是真 `spuId` 候选池与 `shopping` 接口的 TFS 人机验证。若在校园共享 IP 跑，先在正常浏览器人工搜索/浏览商品页，收集详情链接中的 `spuId`（或用干净住宅宽带 IP 走默认关键词两段式自动换 `spuId`），再用 `--spu-ids` / `--spu-ids-file` 分批跑评论接口。一旦返回 `Captcha by TFS` 立即停止当天该 IP 采集 |
-| 淘宝 | 间隔 ≥19s（硬下限 18s）且 62s 内 ≤3 次（代码强制） | 20 条/页 | 1000 页，按窗口配额理论连续约 **5.7~6.5 小时** | **单账号、单 IP 单日不建议硬冲 2 万条**（极易触发 `RGV587` 并被强制登出）。建议分 **3~4 天**完成（每天 5000~6000 条），使用**干净国内住宅 IP + 正常使用的淘宝老账号**（新注册小号抗风险能力弱），6 人各自在**不同家庭宽带/手机热点 + 各自淘宝账号**下采集；每次触发风控即当天停手，冷却后加 `--resume` 续跑 |
+| 当当 | 间隔 ≥2.0s（默认 2.0~2.2s） | 20 条/页（App 接口） | 约 1000 页评论请求 ≈ **40 分钟纯评论请求**，含商品页校验/入池筛除低真实评论商品约 **2~3 小时** | 瓶颈是**非自动真实评论充足的商品池规模**：大量商品 `total_auto_count` 自动好评占 90% 以上。脚本用 `--min-page1-reviews`（默认 10）自动筛掉水分商品。建议准备 **600~1500 个候选实物 `pid`**（`dangdang_pids.txt` 格式），用 `--seed-pids-file` + `--max-products`（分批 80~160）+ `--max-pages-per-product 100` + `--resume` 递增 `--limit` 分几天跑完。**多人切勿在同一校园共享 IP 下同时开跑** |
+| 唯品会 | 间隔 ≥3.0s | `pageSize=20`（部分页不满 20） | 约 1200~1800 请求 × 3.2s ≈ **1.5~2 小时纯评论请求**（按单页平均 11~16 条保守估计） | 瓶颈是真 `spuId` 候选池规模与 `shopping` 接口的 TFS 拦截。在校园 IP 建议用 `--spu-ids-file` 配合 0.6 节方式 B 手动收集的 **500~1500 个真 `spuId`**（跨品牌跨类目）；有干净家庭宽带/手机热点 IP 可用关键词两段式自动扩池。增量续跑用同一累计文件 `--resume`（重扫旧页自动去重跳过）并持续扩充 `spuId` 清单，一旦 `Captcha by TFS` 当天该 IP 停手 |
+| 淘宝 | 间隔 ≥19s（硬下限 18s）且 62s 内 ≤3 次 | 20 条/页 | 1000 页评论接口按窗口配额连续理论约 **5.7~6.5 小时**（加首次商品页加载与缓存未命中导航约 **7~9 小时**） | **强烈建议分 3~4 天完成**（每天 5000~6000 条，第 1 天约 2~2.5 小时），每人**单独的老淘宝账号 + 单独的家庭宽带/手机热点国内 IP**（6 人错峰不同网络各自采）。`--items-file` 准备 **100~200 个跨店铺商品链接**，加 `--meta-html-dir meta_cache` 缓存商品页。触发风控即停手冷却，手动验证后用 `--resume` 续跑 |
+
+> **关于「每人 2 万条 × 6 平台」的团队排期提醒**：上述耗时都是**单人单平台的安全估算**，前提是「一人一账号、一人一独立国内网络 IP、不同人不同商品池」。如果把 6 个人放在同一个校园网出口 IP 下同时跑淘宝或唯品会，出口侧请求速率会翻 6 倍，极易集体触发 `RGV587` / `TFS`，到时不仅慢，反而会让 6 个账号一起进入冷却。**宁可每个人在自己宿舍宽带/手机热点下按安全间隔跑，也不要共享 IP 抢速度。**
 
 ## 8. 合规、隐私与可复现性说明
 
