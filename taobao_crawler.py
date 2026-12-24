@@ -99,6 +99,14 @@ def blank(crawl_time):
     return {k: NA for k in FIELDS} | {"platform": "taobao", "crawl_time": crawl_time}
 
 
+def norm_price(v):
+    """统一价格口径：仅保留数字，去掉 ￥/¥、逗号、空格，便于三平台合并。"""
+    if v in (NA, None, "", [], {}):
+        return NA
+    s = re.sub(r"[^\d.]", "", str(v))
+    return s if s else NA
+
+
 class Mtop:
     def __init__(self, cookie, tk, sleep):
         self.s = requests.Session()
@@ -196,7 +204,7 @@ def parse_detail(d):
         "shop_name": dig(seller, "shopName", default=dig(store, "shopName", default=NA)),
         "ship_from": dig(comp, "deliveryVO", "deliveryFromAddr", default=NA),
         "shop_star": dig(store, "overallScore", default=dig(store, "starNum", default=NA)),
-        "price": dig(price, "price", "priceText", default=NA),
+        "price": norm_price(dig(price, "price", "priceText", default=NA)),
         "category": str(dig(d, "item", "categoryId", default=NA)),
         "sku_image_urls": sku_imgs,
         "spu_image_urls": list(dig(head, "images", default=[]) or []),
@@ -220,7 +228,7 @@ def to_row(rate, item, det, summary, crawl_time, sku_counts):
     if det.get("spu_image_urls"):
         r["spu_image_urls"] = json.dumps(det["spu_image_urls"], ensure_ascii=False)
     r["sku_review_count"] = str(sku_counts.get(str(rate.get("skuId")), NA)) \
-        if sku_counts else NA  # 本地按 skuId 聚合派生
+        if sku_counts else NA  # 本批次内按 skuId 聚合计数（非平台原生 SKU 评论总数）
     r["spu_review_count"] = str(summary.get("total") or summary.get("feedAllCount") or NA)
     r["review_id"] = rid
     r["user_id"] = NA  # 平台 userId 恒为 '0'、昵称掩码，不视为真实用户编号
@@ -242,7 +250,7 @@ def to_row(rate, item, det, summary, crawl_time, sku_counts):
         "review_image_urls": rate.get("feedPicPathList") or [],
         "appended_feed": rate.get("appendedFeed"),
         "read_count": inter.get("readCount"), "comment_count": inter.get("commentCount"),
-        "ai_photo_tag": summary.get("aiPhotoTagText"),
+        "ai_photo_tag_text_global": summary.get("aiPhotoTagText"),
         "shop_url": det.get("shop_url"), "seller_id": det.get("seller_id"),
         "total_page": summary.get("totalPage"),
     }, ensure_ascii=False)
@@ -290,10 +298,9 @@ def main():
                 d = get_detail(m, item, ddata)
                 det = parse_detail(d) if d else {}
                 time.sleep(sleep)
-            summary, rates, sku_counts = {}, [], {}
-            got = 0
+            summary, rates = {}, []
             for page in range(1, args.pages + 1):
-                if len(rows) >= args.limit:
+                if len(rates) >= args.limit:
                     break
                 j, ret = m.call(REVIEW_API, REVIEW_V,
                                 {"auctionNumId": item, "pageNo": page,
@@ -310,21 +317,25 @@ def main():
                     stats["empty_pages"] += 1
                     break
                 rates.extend(page_rates)
-                for rt in page_rates:
-                    sid = str(rt.get("skuId") or "")
-                    if sid:
-                        sku_counts[sid] = sku_counts.get(sid, 0) + 1
-                for rt in page_rates:
-                    rid = str(rt.get("id") or "")
-                    if rid in seen:
-                        continue
-                    seen.add(rid)
-                    rows.append(to_row(rt, item, det, summary, crawl_time, sku_counts))
-                    got += 1
-                    if len(rows) >= args.limit:
-                        break
-                print(f"  {item} p{page}: +{len(page_rates)} (uniq={len(rows)})", flush=True)
+                print(f"  {item} p{page}: +{len(page_rates)} (batch={len(rates)})", flush=True)
                 time.sleep(sleep)
+            # 两阶段落行：先汇总本批次全部 rate，再统一算 sku_counts，
+            # 避免同一 skuId 的 sku_review_count 因分页而出现列内口径不一致。
+            sku_counts = {}
+            for rt in rates:
+                sid = str(rt.get("skuId") or "")
+                if sid:
+                    sku_counts[sid] = sku_counts.get(sid, 0) + 1
+            got = 0
+            for rt in rates:
+                if len(rows) >= args.limit:
+                    break
+                rid = str(rt.get("id") or "")
+                if rid in seen:
+                    continue
+                seen.add(rid)
+                rows.append(to_row(rt, item, det, summary, crawl_time, sku_counts))
+                got += 1
             stats["per_item"].append({"item": item, "comments": got})
     except RiskBlocked as e:
         print("STOP:", e, file=sys.stderr, flush=True)

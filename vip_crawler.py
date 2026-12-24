@@ -31,6 +31,7 @@ import sys
 import json
 import time
 import csv
+import re
 import hashlib
 import datetime
 import argparse
@@ -55,7 +56,16 @@ FIELDS = [
 ]
 
 RATING = {"VERY_SATISFIED": 5, "SATISFIED": 4, "NORMAL": 3,
-          "UNSATISFIED": 2, "VERY_UNSATISFIED": 1}
+          "UNSATISFIED": 2, "DISSATISFIED": 2,
+          "VERY_UNSATISFIED": 1, "VERY_DISSATISFIED": 1}
+
+
+def norm_price(v):
+    """统一价格口径：仅保留数字，便于三平台合并。"""
+    if v in (NA, None, "", [], {}):
+        return NA
+    s = re.sub(r"[^\d.]", "", str(v))
+    return s if s else NA
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -152,7 +162,7 @@ def to_row(item, crawl_time):
     r["shop_star"] = NA
     r["sku_review_count"] = NA
     r["spu_review_count"] = NA
-    r["price"] = str(prod.get("vipShopPrice") or NA)
+    r["price"] = norm_price(prod.get("vipShopPrice") or NA)
     r["category"] = "cat3_" + str(prod.get("cat3Id")) if prod.get("cat3Id") else NA
     r["sku_image_urls"] = NA
     r["spu_image_urls"] = json.dumps(imgs, ensure_ascii=False) if imgs else NA
@@ -168,7 +178,7 @@ def to_row(item, crawl_time):
     r["truth_label"] = NA
     r["extra_json"] = json.dumps({
         "product_title": prod.get("goodsName") or prod.get("titleNoBrand"),
-        "original_price": prod.get("marketPrice"),
+        "original_price": norm_price(prod.get("marketPrice")),
         "review_rating": RATING.get(rep.get("satisfiedStatus"), NA),
         "user_level": (str(user.get("memberLvl") or "") + "/" +
                        str(user.get("degreeNew") or "")).strip("/") or NA,

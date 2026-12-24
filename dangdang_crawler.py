@@ -112,38 +112,54 @@ def find(pattern, text, default=NA, flags=re.S):
 
 
 def get_product_page(pid, session):
-    """商品页（GBK）解析：店铺/类目/价格/主图/发货地/描述。"""
+    """商品页（GBK）解析：店铺/类目/价格/主图/发货地/描述。
+
+    var prodSpuInfo 是标准 JSON（中文以 \\uXXXX 转义），必须 json.loads，
+    不能用 'key=value' 形式正则，否则 categoryPath/pathName 取不到。
+    """
     url = PRODUCT_URL.format(pid=pid)
     r = session.get(url, timeout=25, proxies=PROXIES)
     check_waf(r.text, f"商品页 {pid}")
     t = gbk(r)
     if r.status_code != 200:
         return {"error": f"HTTP {r.status_code}"}
-    shop_id = find(r"shopId['\"]?\s*[:=]\s*['\"](\d+)", t)
-    dd_shop_id = find(r"ddShopId['\"]?\s*[:=]\s*['\"](\d+)", t)
+    m = re.search(r"var\s+prodSpuInfo\s*=\s*(\{.*?\});", t, re.S)
+    try:
+        info = json.loads(m.group(1)) if m else {}
+    except Exception:
+        info = {}
+    shop_id = str(info.get("shopId") or NA)
+    dd_shop_id = str(info.get("ddShopId") or NA)
     if shop_id in (NA, "0"):
         shop_id = dd_shop_id
-    shop_name = find(r"dd_name=['\"]自营品牌店名称['\"][^>]*title=['\"]([^'\"]+)", t)
+    # 自营店名：title 属性在 dd_name 之前
+    shop_name = find(r"title=['\"]([^'\"]+)['\"][^>]*dd_name=['\"]自营品牌店名称", t)
+    if shop_name == NA:
+        shop_name = find(r"dd_name=['\"]自营品牌店名称['\"][^>]*title=['\"]([^'\"]+)", t)
     if shop_name == NA:
         shop_name = find(r"由[“\"']<b>([^<]+)</b>[”\"']发货", t)
     if shop_name == NA:
-        shop_name = find(r"class=['\"]name['\"][^>]*>\s*([^<]{2,40}?)\s*</", t)
+        shop_name = strip_tags(find(r"class=['\"]name['\"][^>]*>(.*?)</", t))
     return {
         "shop_id": shop_id,
         "dd_shop_id": dd_shop_id,
         "shop_name": shop_name,
         "ship_from": strip_tags(find(r"id=['\"]shop-geo-name['\"][^>]*>(.*?)</span>", t)),
         "price": strip_tags(find(r"id=['\"]dd-price['\"][^>]*>(.*?)</p>", t)),
-        "original_price": strip_tags(find(r"id=['\"]original-price['\"][^>]*>(.*?)</p>", t)),
-        "category": find(r"categoryPath=['\"]([^'\"]+)", t),
-        "category_name": find(r"pathName=['\"]([^'\"]+)", t),
+        # original-price 是 div 不是 p，必须到 </div> 截止，否则会把后续脚本数字串进来
+        "original_price": strip_tags(find(r"id=['\"]original-price['\"][^>]*>(.*?)</div>", t)),
+        "category": str(info.get("categoryPath") or NA),
+        "category_name": str(info.get("pathName") or NA),
+        "category_id": str(info.get("categoryId") or NA),
         "sku_image_urls": find(r"id=['\"]largePic['\"][^>]*src=['\"]([^'\"]+)", t),
         "sku_desc": strip_tags(find(r"id=['\"]detail_describe['\"][^>]*>(.*?)</div>", t))
-                     or find(r"productSubName=['\"]([^'\"]+)", t),
-        "medium_id": find(r"mediumId['\"]?\s*[:=]\s*['\"](\d+)", t, "0"),
-        "main_product_id": find(r"mainProductId['\"]?\s*[:=]\s*['\"](\d+)", t, pid),
-        "template": "publish" if re.search(r"template['\"]?\s*[:=]\s*['\"]publish", t) else "cloth",
-        "sup_id": find(r"supId['\"]?\s*[:=]\s*['\"]([^'\"]+)", t),
+                     or str(info.get("productSubName") or NA),
+        "medium_id": str(info.get("mediumId") or "0"),
+        "main_product_id": str(info.get("mainProductId") or pid),
+        "template": str(info.get("template") or
+                        ("publish" if re.search(r"template[\"']?\s*[:=]\s*[\"']publish", t)
+                         else "cloth")),
+        "sup_id": str(info.get("supId") or NA),
     }
 
 
@@ -214,8 +230,8 @@ def parse_fragment(frag, pid):
         start = marks[i - 1].end() if i > 0 else 0
         end = marks[i + 1].start() if i + 1 < len(marks) else len(frag)
         # data-comment-id 位于评论块尾部的 support 容器上：
-        # 正文/时间/昵称在其之前，点赞/回复计数在其之后，必须分开取，
-        # 否则会把上一条评论的 data-number 误算到下一条。
+        # 正文/时间/评分在其之前，点赞/回复数/昵称/头像在其之后，必须分开取，
+        # 否则会把上一条评论的 data-number 或昵称错配到下一条。
         head, tail = frag[start:m.start()], frag[m.end():end]
         cid = m.group(1)
         txt = find(r'class=["\']describe_detail["\'][^>]*>\s*<span[^>]*>(.*?)</span>', head)
@@ -225,11 +241,15 @@ def parse_fragment(frag, pid):
         like = find(r'class=["\'][^"\']*j_zan[^"\']*["\'][^>]*data-number=["\'](\d+)', tail)
         if like == NA:
             like = find(r'data-number=["\'](\d+)["\'][^>]*class=["\'][^"\']*j_zan', tail)
-        uname = find(r'class=["\']name["\'][^>]*title=["\']([^"\']+)', head)
-        if uname == NA:
-            uname = find(r'class=["\']name["\'][^>]*>([^<]+)<', head)
-        avatar = find(r'<img[^>]+src=["\']([^"\']*imghead[^"\']*)', head)
-        uid = find(r"imghead/[^'\"]*/(\d+)-", avatar if avatar != NA else head)
+        pinglun = find(r'class=["\']pinglun["\'][^>]*>(.*?)</div>', head, "")
+        score = find(r'<em>([^<]+)</em>', pinglun)
+        # 真实 DOM 顺序：items_right(内容/时间/评分) -> support(data-comment-id + 赞数)
+        #                -> left_pic(昵称/头像)。故昵称与头像在 tail 中，不能放 head。
+        uname = find(r'class=["\']name["\'][^>]*title=["\']([^"\']+)', tail)
+        if uname in (NA, ""):
+            uname = find(r'class=["\']name["\'][^>]*>([^<]+)<', tail)
+        avatar = find(r'<img[^>]+src=["\']([^"\']*imghead[^"\']*)', tail)
+        uid = find(r"imghead/[^'\"]*/(\d+)-", avatar if avatar != NA else tail)
         out.append({
             "review_id": cid,
             "review_time": tm,
@@ -240,7 +260,7 @@ def parse_fragment(frag, pid):
             "user_id": hashlib.md5((uid + SALT).encode()).hexdigest()[:16]
                        if uid != NA else NA,              # 本地派生（头像数字 token）
             "reply_count": find(r'reply_new[^>]*data-number=["\'](\d+)', tail),
-            "score": find(r'class=["\']pinglun["\'][^>]*>\s*<em>([^<]+)', head),
+            "score": score,
             "_pid": pid,
         })
     return out
@@ -264,6 +284,14 @@ def blank(crawl_time, platform="dangdang"):
     return {k: NA for k in FIELDS} | {"platform": platform, "crawl_time": crawl_time}
 
 
+def norm_price(v):
+    """统一价格口径：仅保留数字，去掉 ￥/¥、逗号、空格，便于三平台合并。"""
+    if v in (NA, None, "", [], {}):
+        return NA
+    s = re.sub(r"[^\d.]", "", str(v))
+    return s if s else NA
+
+
 def to_row(c, prod, star, summary, crawl_time, spu_images):
     r = blank(crawl_time)
     pid = c["_pid"]
@@ -274,7 +302,7 @@ def to_row(c, prod, star, summary, crawl_time, spu_images):
     r["shop_star"] = star
     r["sku_review_count"] = NA                       # 平台按 SPU 聚合，不提供
     r["spu_review_count"] = str(summary.get("total_comment_num") or NA)
-    r["price"] = prod.get("price", NA)
+    r["price"] = norm_price(prod.get("price", NA))
     r["category"] = prod.get("category_name", NA) if prod.get("category_name") != NA else prod.get("category", NA)
     r["sku_image_urls"] = prod.get("sku_image_urls", NA)
     r["spu_image_urls"] = json.dumps(spu_images, ensure_ascii=False) if spu_images else NA  # 本地派生
@@ -291,7 +319,7 @@ def to_row(c, prod, star, summary, crawl_time, spu_images):
     r["extra_json"] = json.dumps({
         "spu_id": prod.get("main_product_id"),
         "category_path": prod.get("category"),
-        "original_price": prod.get("original_price"),
+        "original_price": norm_price(prod.get("original_price")),
         "dd_shop_id": prod.get("dd_shop_id"),
         "sup_id": prod.get("sup_id"),
         "user_name": c["user_name"],
