@@ -1,0 +1,17 @@
+# 采集产物与登录凭证绝不入库
+*.csv
+*.jsonl
+*_stats.json
+
+# 登录态 / Cookie / 密钥
+login_state.json
+login_live_state.json
+*storage_state*.json
+*_state.json
+.env
+
+# 浏览器 Profile
+.browser_profile/
+__pycache__/
+*.pyc
+.venv/
