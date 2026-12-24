@@ -15,3 +15,9 @@ login_live_state.json
 __pycache__/
 *.pyc
 .venv/
+
+# 额外防止任意命名形式的 cookie/storage_state 文件入库
+state*.json
+*cookie*.json
+storage_state.json
+*.har
