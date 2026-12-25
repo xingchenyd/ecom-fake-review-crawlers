@@ -566,6 +566,9 @@ def collect(client, keywords, pages, limit, resume_ids, out_path, category_group
                 break
 
     rows = []
+    if resume_ids and os.path.exists(out_path):
+        with open(out_path, encoding="utf-8-sig") as f:
+            rows = list(csv.DictReader(f))
     rate_cache = {}
     used_rate_ids = set()
     skipped_core = 0
