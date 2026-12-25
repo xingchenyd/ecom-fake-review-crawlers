@@ -1022,15 +1022,17 @@ def _dd_candidate_pid_stream(client, seed_pids, keywords, sort_type="sales_1", i
 
 def run_product_unit(args):
     """商品粒度模式（--unit product）：每行一个唯一商品 pid（spu_id），行数 == 唯一商品数。
-    - 支持 --category-profile 锁定单一类别：只用该画像关键词扩池（跨关键词轮转），强制不混入图书（图书不是本组四类中的任何一类），
-      并按商品详情标题做 apply_profile_category 严格过滤；该平台该类别真实候选不足时如实返回已有数量与退出码 3，绝不拿其它类凑数。
+    - 支持任意自定义类别：--category-name 自定义类别名 + --keywords/--keywords-file 自定义关键词（传了自定义词默认只搜自定义词）+
+      --include-words/--exclude-words 标题过滤；该平台该类别真实候选不足时如实返回已有数量与退出码 3，绝不拿其它类凑数。
+    - 默认排除图书类候选（is_publication=1 或 01. 类目）；若目标类别本身是图书，显式加 --include-books 即可采集图书。
     - 三核心（标题/价格/商品图）100% 有值；有未重复评论则填 1 条代表评论，无评论则评论字段如实 NA、review_image_urls="[]"。
     """
-    from category_utils import DEFAULT_PRODUCT_KEYWORDS, CATEGORY_PROFILES, apply_profile_category
+    from category_utils import (DEFAULT_PRODUCT_KEYWORDS, apply_generic_category,
+                                resolve_category_args, resolve_product_keyword_list, match_generic_category)
 
-    profile_key = getattr(args, "category_profile", "") or ""
-    category_name = (getattr(args, "category_name", "") or "").strip()
-    profile = CATEGORY_PROFILES.get(profile_key) if profile_key else None
+    cat_opts = resolve_category_args(args)
+    category_name = cat_opts["category_name"]
+    include_words, exclude_words = cat_opts["include_words"], cat_opts["exclude_words"]
     max_pages_kw = max(1, int(getattr(args, "max_pages_per_kw", 24) or 24))
     target = int(args.target_products or args.limit)
 
@@ -1059,20 +1061,18 @@ def run_product_unit(args):
             if p.strip().isdigit() and p.strip() not in seed_pids:
                 seed_pids.append(p.strip())
 
-    kw_list = [k.strip() for k in (args.keywords or "").split(",") if k.strip()]
-    for k in (profile["keywords"] if profile else DEFAULT_PRODUCT_KEYWORDS):
-        if k not in kw_list:
-            kw_list.append(k)
-
-    cat_disp = category_name or (profile["category_name"] if profile else "")
-    print(f"[商品模式启动] 模式={'单一类别【' + cat_disp + '】' if profile else '全品类'}；目标唯一商品 {target} 个（已有 {len(rows)}）；"
-          f"种子 {len(seed_pids)} 个，候选关键词 {len(kw_list)} 个（每词最多 {max_pages_kw} 页），请求基础间隔 >= {sleep}s，免登录匿名采集（严禁图书凑数）", flush=True)
+    kw_list = resolve_product_keyword_list(cat_opts, DEFAULT_PRODUCT_KEYWORDS)
+    cat_disp = category_name
+    mode_label = f"指定类别【{cat_disp}】" if cat_disp else ("标题规则过滤模式" if (include_words or exclude_words) else "全品类模式")
+    book_msg = "已开启 --include-books（包含图书候选）" if getattr(args, "include_books", False) else "默认排除图书候选（爬图书类请加 --include-books）"
+    print(f"[商品模式启动] 模式={mode_label}；目标唯一商品 {target} 个（已有 {len(rows)}）；"
+          f"种子 {len(seed_pids)} 个，候选关键词 {len(kw_list)} 个（每词最多 {max_pages_kw} 页），请求基础间隔 >= {sleep}s，免登录匿名采集（{book_msg}）", flush=True)
 
     stopped_reason = "candidate_pool_exhausted"
     skipped_invalid, skipped_err, skipped_cat = 0, 0, 0
     try:
         for pid, kw in _dd_candidate_pid_stream(client, seed_pids, kw_list, sort_type=args.sort_type,
-                                               include_books=False, max_kw_pages=max_pages_kw):
+                                               include_books=bool(getattr(args, "include_books", False)), max_kw_pages=max_pages_kw):
             if len(rows) >= target:
                 break
             if pid in seen_spu:
@@ -1091,10 +1091,10 @@ def run_product_unit(args):
                 skipped_invalid += 1
                 continue
 
-            # 先用详情标题做画像过滤（非本类直接跳过，省掉一次评论接口请求）
-            if profile_key:
-                from category_profiles import match_category_profile
-                if not match_category_profile(prod.get("title") or "", prod.get("spu_desc") or "", profile_key):
+            # 先用详情标题做包含/排除词过滤（非本类直接跳过，省掉一次评论接口请求）
+            if include_words or exclude_words:
+                ok_t, _ = match_generic_category(prod.get("title") or "", include_words=include_words, exclude_words=exclude_words)
+                if not ok_t:
                     skipped_cat += 1
                     continue
 
@@ -1133,8 +1133,9 @@ def run_product_unit(args):
                 full_path = (json.loads(r.get("extra_json") or "{}") or {}).get("category_full_path") or ""
             except Exception:
                 full_path = ""
-            if not apply_profile_category(r, profile_key=profile_key, category_name=category_name,
-                                          kw=kw or "", full_path=full_path, leaf_name=prod.get("category") or ""):
+            if not apply_generic_category(r, category_name=category_name,
+                                          kw=kw or "", full_path=full_path, leaf_name=prod.get("category") or "",
+                                          include_words=include_words, exclude_words=exclude_words):
                 skipped_cat += 1
                 continue
             try:
@@ -1169,7 +1170,7 @@ def run_product_unit(args):
     rev_rows = sum(1 for x in rows if x.get("review_id") not in (None, "", NA))
     stats = {
         "platform": "dangdang", "unit": "product",
-        "category_profile": profile_key or NA, "category_name": (cat_disp or NA),
+        "category_name": (cat_disp or NA), "include_words": include_words, "exclude_words": exclude_words,
         "target_unique_products": target, "collected_unique_products": len(rows),
         "rows_with_review": rev_rows,
         "core_check": {"all_three_core_ok_pct": round(sum(1 for r in rows if core_ok(r)) * 100.0 / len(rows), 2) if rows else 0.0},
@@ -1196,7 +1197,7 @@ def main():
     ap.add_argument("--seed-pids-file", default="",
                     help="从 txt 文件读取种子 pid（逗号/空格/换行分隔，一行一个最佳），适合大批量共享商品池；给了该文件则不再自动混入内置种子")
     ap.add_argument("--keywords", default="",
-                    help="搜索关键词（逗号分隔）。不传时：商品模式用 --category-profile 画像词库或全品类词库；评论模式用默认词")
+                    help="搜索关键词（逗号分隔）。商品模式：传了自定义关键词则只搜自定义词（除非加 --include-default-keywords）；不传且有 --category-name 时搜类别名；评论模式用默认词")
     ap.add_argument("--sort-type", default="sales_1", help="搜索排序类型（官方 nav.tpl：sales_1 销量、default_0 默认、score_1 好评），默认 sales_1")
     ap.add_argument("--include-books", action="store_true",
                     help="搜索候选中包含图书（默认仅保留 is_publication!='1' 且类目非 01. 开头的非图书实物商品；显式 seed-pids 不受此过滤影响）")

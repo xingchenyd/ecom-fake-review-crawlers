@@ -598,16 +598,16 @@ except Exception:
 
 def run_product_unit(args):
     """商品粒度模式（--unit product）：主表每行一个唯一 spu_id，行数 == 唯一 spu_id 数。
-    - 支持 --category-profile 锁定单一类别（羽绒服/数码/家居/美妆个护）：关键词库只取该画像词库（跨子类轮转），
-      先用 productId->spuId 映射接口标题粗筛，再用正式商品标题精筛（apply_profile_category），非本类绝不凑数；
+    - 支持任意自定义类别（--category-name 标签 + --keywords/--keywords-file 关键词 + --include-words/--exclude-words 标题过滤）：
+      传了自定义关键词默认只搜自定义词；先用 productId->spuId 映射接口标题粗筛，再用正式商品标题精筛（apply_generic_category），非本类绝不凑数；
     - 三核心（标题/价格/官方商品图）100% 来自 reputationProduct；每商品取第 1 页第 1 条未重复的真实评论；
     - 全程复用 client 内置 _pace() 限速与 TFS 风控停机（退出码 2 原子落盘，--resume 可续跑）。
     """
-    from category_utils import DEFAULT_PRODUCT_KEYWORDS, CATEGORY_PROFILES, match_category_profile, apply_profile_category
-
-    profile_key = getattr(args, "category_profile", "") or ""
-    category_name = (getattr(args, "category_name", "") or "").strip()
-    profile = CATEGORY_PROFILES.get(profile_key) if profile_key else None
+    from category_utils import (DEFAULT_PRODUCT_KEYWORDS, apply_generic_category,
+                                resolve_category_args, resolve_product_keyword_list, match_generic_category)
+    cat_opts = resolve_category_args(args)
+    category_name = cat_opts["category_name"]
+    include_words, exclude_words = cat_opts["include_words"], cat_opts["exclude_words"]
     max_pages_kw = max(1, int(getattr(args, "max_pages_per_kw", 24) or 24))
     target = int(args.target_products or args.limit)
 
@@ -632,14 +632,12 @@ def run_product_unit(args):
         return 1
 
     t0 = time.time()
-    kw_list = [k.strip() for k in (args.keywords or "").split(",") if k.strip()]
-    for k in (profile["keywords"] if profile else DEFAULT_PRODUCT_KEYWORDS):
-        if k not in kw_list:
-            kw_list.append(k)
+    kw_list = resolve_product_keyword_list(cat_opts, DEFAULT_PRODUCT_KEYWORDS)
     init_cap = min(max_pages_kw, max(6, int(args.search_pages_per_kw or 2) if int(args.search_pages_per_kw or 2) >= 6 else 6))
-    cat_disp = category_name or (profile["category_name"] if profile else "")
+    cat_disp = category_name
+    mode_label = f"指定类别【{cat_disp}】" if cat_disp else ("标题规则过滤模式" if (include_words or exclude_words) else "全品类模式")
 
-    print(f"[商品模式启动] 模式={'单一类别【' + cat_disp + '】' if profile else '全品类'}；"
+    print(f"[商品模式启动] 模式={mode_label}；"
           f"目标唯一商品 {target} 个（已有 {len(rows)}）；关键词 {len(kw_list)} 个，初始页窗口每词 {init_cap} 页（单页60个productId，上限 {max_pages_kw} 页），"
           f"接口基础间隔 >= {sleep}s", flush=True)
 
@@ -657,9 +655,11 @@ def run_product_unit(args):
         if not s or s in yielded:
             return None
         mtitle = m.get("title") or ""
-        if profile_key and mtitle and mtitle != NA and not match_category_profile(mtitle, "", profile_key):
-            yielded.add(s)
-            return None
+        if (include_words or exclude_words) and mtitle and mtitle != NA:
+            ok_m, _ = match_generic_category(mtitle, include_words=include_words, exclude_words=exclude_words)
+            if not ok_m:
+                yielded.add(s)
+                return None
         yielded.add(s)
         bsn, gid = m.get("brand_sn"), m.get("product_id")
         ref = f"https://detail.vip.com/detail-{bsn}-{gid}.html" if (bsn and gid) else "https://detail.vip.com/"
@@ -768,7 +768,8 @@ def run_product_unit(args):
             if chosen.get("review_time") in (None, ""):
                 chosen["review_time"] = NA
             full_path = ""
-            if not apply_profile_category(chosen, profile_key=profile_key, category_name=category_name, kw=kw or "", full_path=full_path):
+            if not apply_generic_category(chosen, category_name=category_name, kw=kw or "", full_path=full_path,
+                                          include_words=include_words, exclude_words=exclude_words):
                 skipped_cat += 1
                 continue
             try:
@@ -800,7 +801,7 @@ def run_product_unit(args):
     save_csv(args.out, rows)
     stats = {
         "platform": "vip", "unit": "product",
-        "category_profile": profile_key or NA, "category_name": (cat_disp or NA),
+        "category_name": (cat_disp or NA), "include_words": include_words, "exclude_words": exclude_words,
         "target_unique_products": target, "collected_unique_products": len(rows),
         "core_check": {"all_three_core_ok_pct": round(sum(1 for r in rows if core_ok(r)) * 100.0 / len(rows), 2) if rows else 0.0},
         "skipped_candidates": skipped_candidates, "skipped_rows_spu_mismatch": skipped_mismatch,
@@ -821,7 +822,7 @@ def main():
     ap.add_argument("--state", required=True, help="Playwright storage_state JSON（含 .vip.com 登录 cookie）")
     ap.add_argument("--spu-ids", default="", help="可选：直接指定真实 spuId（逗号分隔），跳过 shopping 搜索与 module/list 接口（TFS 敏感 IP 推荐）")
     ap.add_argument("--spu-ids-file", default="", help="可选：从文本文件读取逗号/换行分隔的真实 spuId")
-    ap.add_argument("--keywords", default="", help="搜索关键词（逗号分隔）。不传时：商品模式用 --category-profile 画像词库或全品类词库；评论模式用默认词）")
+    ap.add_argument("--keywords", default="", help="搜索关键词（逗号分隔）。商品模式：传了自定义关键词则只搜自定义词（除非加 --include-default-keywords）；不传且有 --category-name 时搜类别名；都不传用全品类词库")
     ap.add_argument("--search-pages-per-kw", type=int, default=2, help="关键词模式每个关键词搜索页数（pageOffset 递增）")
     ap.add_argument("--limit", type=int, default=300, help="目标评论条数，默认 300")
     ap.add_argument("--max-pages-per-product", type=int, default=40, help="单 SPU 最大翻页数上限（轮询翻页保证商品多样性）")

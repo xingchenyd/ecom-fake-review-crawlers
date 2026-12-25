@@ -553,14 +553,15 @@ def run_product_unit(args):
     - 评论来源说明：闲鱼无商品级评论区，评价挂在卖家名下（seller_trade_rate，cardData.itemId=0）。
       商品行附带该卖家评价列表中【全局未使用过】的 1 条真实评价（review_id 不重复）；若该卖家的评价已被其它商品用完，
       评论字段如实为 NA（review_image_urls="[]"），并在 extra_json.review_attached=False 标明。商品模式验收允许 review_date 为 NA。
-    - 支持 --category-profile 锁定单一类别（羽绒服/数码/家居/美妆个护）：关键词只取画像词库，标题严格过滤非本类商品。
+    - 支持任意自定义类别（--category-name 标签 + --keywords/--keywords-file 关键词 + --include-words/--exclude-words 标题过滤），非本类商品绝不凑数。
     - 真正的断点续跑（修复旧版 --resume 用 rows=[] 重写文件丢光旧数据的 bug）：
       * --resume 恢复旧 CSV 全部唯一 spu_id 行与已用 review_id；
       * 侧车 <out>_runstate.json 持久化 processed_ids（已检查过但失败/过滤的商品也不再重复请求）与各关键词翻页游标；
       * 每 10 个新增商品与每次搜索页结束原子落盘 CSV + 状态 JSON。
     - 卖家城市补齐到 extra_json.seller_city；product_attrs 为合法 JSON 对象；商品图与评价图严格 0 重叠；truth_label 恒 NA。
     """
-    from category_utils import DEFAULT_PRODUCT_KEYWORDS, CATEGORY_PROFILES, match_category_profile, apply_profile_category
+    from category_utils import (DEFAULT_PRODUCT_KEYWORDS, apply_generic_category,
+                                resolve_category_args, resolve_product_keyword_list, match_generic_category)
 
     target = int(args.target_products or args.limit)
     if os.path.exists(args.out) and os.path.getsize(args.out) > 0:
@@ -597,16 +598,13 @@ def run_product_unit(args):
         except Exception as e:
             print(f"[警告] 状态文件读取异常，按 CSV 重建：{e}", flush=True)
 
-    profile_key = getattr(args, "category_profile", "") or ""
-    category_name = (getattr(args, "category_name", "") or "").strip()
-    profile = CATEGORY_PROFILES.get(profile_key) if profile_key else None
+    cat_opts = resolve_category_args(args)
+    category_name = cat_opts["category_name"]
+    include_words, exclude_words = cat_opts["include_words"], cat_opts["exclude_words"]
     max_pages_kw = max(1, int(getattr(args, "max_pages_per_kw", 24) or 24))
     max_cap = max(int(state.get("page_cap", 5)), max_pages_kw)
 
-    kw_list = [k.strip() for k in (args.keywords or "").split(",") if k.strip()]
-    for k in (profile["keywords"] if profile else DEFAULT_PRODUCT_KEYWORDS):
-        if k not in kw_list:
-            kw_list.append(k)
+    kw_list = resolve_product_keyword_list(cat_opts, DEFAULT_PRODUCT_KEYWORDS)
     if not kw_list:
         raise SystemExit("关键词列表为空")
     kset = set(kw_list)
@@ -636,7 +634,8 @@ def run_product_unit(args):
         })
         _save_json_atomic(state_path, st)
 
-    print(f"[闲鱼商品模式启动] 类别={'单一类别【' + (category_name or (profile['category_name'] if profile else '')) + '】' if profile else '全品类'}；"
+    xy_mode_label = f"指定类别【{category_name}】" if category_name else ("标题规则过滤模式" if (include_words or exclude_words) else "全品类模式")
+    print(f"[闲鱼商品模式启动] 类别={xy_mode_label}；"
           f"目标唯一商品 {target} 个（已恢复 {len(rows)}）；关键词 {len(kw_list)} 个，页窗口 {page_cap}（上限 {max_cap}），"
           f"mtop 接口基础间隔 >= {sleep}s（含评论接口）。注意：闲鱼评价挂在卖家维度，附带时严格保证 review_id 不重复。", flush=True)
 
@@ -720,9 +719,11 @@ def run_product_unit(args):
                     continue
                 base, seller_id = parsed
 
-                if profile_key and not match_category_profile(base.get("product_title") or "", base.get("spu_desc") or "", profile_key):
-                    skipped_cat += 1
-                    continue
+                if include_words or exclude_words:
+                    ok_t, _ = match_generic_category(base.get("product_title") or "", include_words=include_words, exclude_words=exclude_words)
+                    if not ok_t:
+                        skipped_cat += 1
+                        continue
 
                 # 附带卖家维度真实评价：必须 review_id 全局未用过（不能两个商品带同一条评价）
                 rv_chosen = None
@@ -759,7 +760,8 @@ def run_product_unit(args):
                 base["spu_id"] = str(iid)
                 base["truth_label"] = NA
                 base["extra_json"] = as_json(ex_base)
-                if not apply_profile_category(base, profile_key=profile_key, category_name=category_name, kw=kw):
+                if not apply_generic_category(base, category_name=category_name, kw=kw,
+                                              include_words=include_words, exclude_words=exclude_words):
                     skipped_cat += 1
                     continue
                 try:
@@ -838,7 +840,7 @@ def main():
     ap = argparse.ArgumentParser(description="闲鱼真实商品与卖家评价采集器（38列统一字段）")
     ap.add_argument("--state", default="", help="Playwright storage_state.json（含 goofish.com 登录 Cookie）")
     ap.add_argument("--cookie", default="", help="已登录 www.goofish.com 的完整 Cookie 字符串")
-    ap.add_argument("--keywords", default="", help="搜索关键词，逗号分隔（不传时：商品模式用 --category-profile 画像词库或全品类词库；review 模式用默认数码词）")
+    ap.add_argument("--keywords", default="", help="搜索关键词，逗号分隔（商品模式：传了自定义词则只搜自定义词，除非加 --include-default-keywords；不传且有 --category-name 时搜类别名；都不传用全品类词库）")
     ap.add_argument("--pages", type=int, default=1, help="每个关键词搜索页数（每页 30 条）")
     ap.add_argument("--limit", type=int, default=300, help="输出行数上限")
     ap.add_argument("--sleep", type=float, default=SAFE_MIN_SLEEP,

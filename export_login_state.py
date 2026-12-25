@@ -168,10 +168,10 @@ def main():
                     print(f"[成功] 登录态已保存并校验通过：{out_path}（{size_kb} KB）", flush=True)
                     if args.platform == "vip":
                         print("下一步（唯品会按类别 2 万商品）：", flush=True)
-                        print(f"  python vip_crawler.py --state {os.path.basename(out_path)} --unit product --target-products 20000 --category-profile <down_jacket|digital|home|beauty> --out vip_category_20000.csv", flush=True)
+                        print(f"  python vip_crawler.py --state {os.path.basename(out_path)} --unit product --target-products 20000 --category-name <你的类别名> --keywords <关键词1,关键词2> --out vip_category_20000.csv", flush=True)
                     elif args.platform == "xianyu":
                         print("下一步（闲鱼按类别 2 万商品）：", flush=True)
-                        print(f"  python xianyu_crawler.py --state {os.path.basename(out_path)} --unit product --target-products 20000 --category-profile <down_jacket|digital|home|beauty> --out xianyu_category_20000.csv", flush=True)
+                        print(f"  python xianyu_crawler.py --state {os.path.basename(out_path)} --unit product --target-products 20000 --category-name <你的类别名> --keywords <关键词1,关键词2> --out xianyu_category_20000.csv", flush=True)
                     else:
                         print("提示：淘宝爬虫默认强制使用 --attach-cdp 连接已登录浏览器（独立 --state 模式已被安全禁用）。", flush=True)
                         print("请按 README 用带 --remote-debugging-port=9222 的 Edge 扫码登录后直接 --attach-cdp 采集，无需本 JSON。", flush=True)

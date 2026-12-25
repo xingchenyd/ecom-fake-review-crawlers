@@ -209,21 +209,119 @@ DEFAULT_PRODUCT_KEYWORDS = list(dict.fromkeys(DEFAULT_PRODUCT_KEYWORDS))
 
 
 # ---------------------------------------------------------------------------
-# 按单一商品类别分工（羽绒服 / 数码 / 家居 / 美妆个护）的统一过滤与标签辅助
+# 通用类别采集参数与标题过滤（不绑定任何固定类别画像或人员分工，任意类别可用）
 # ---------------------------------------------------------------------------
-from category_profiles import CATEGORY_PROFILES, match_category_profile
+import os
+import re
+
+
+def parse_word_list(raw):
+    """把逗号/中文逗号/空格/换行分隔的词表解析为去重保序列表。None/空串返回 []。"""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple, set)):
+        raw = ",".join(str(x or "") for x in raw)
+    out = []
+    for p in re.split(r"[,，\s]+", str(raw)):
+        s = p.strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def _word_hit(word, text):
+    """支持普通子串词与 re: 开头的正则词（对标题做大小写不敏感匹配）。"""
+    w = (word or "").strip()
+    if not w or not text:
+        return False
+    if w.lower().startswith("re:"):
+        try:
+            return re.search(w[3:], text, flags=re.IGNORECASE) is not None
+        except re.error:
+            return False
+    return w.lower() in text.lower()
+
+
+def match_generic_category(title, include_words=None, exclude_words=None, spu_desc=""):
+    """通用标题过滤，返回 (是否保留, 命中的包含词标签或 None)：
+    - exclude_words 非空：标题命中任一排除词（支持 re: 正则）-> 丢弃 (False, None)
+    - include_words 非空：标题须命中至少一个包含词 -> (True, 包含词标签)，否则 (False, None)
+    - 两者皆空：不过滤，全部保留 (True, None)
+    注：include_words/exclude_words 支持直接传逗号分隔字符串或字符串列表。
+    """
+    text = str(title or "")
+    exc = parse_word_list(exclude_words)
+    inc = parse_word_list(include_words)
+    for w in exc:
+        if _word_hit(w, text):
+            return False, None
+    if inc:
+        for w in inc:
+            if _word_hit(w, text):
+                label = w[3:] if w.lower().startswith("re:") else w
+                return True, label
+        return False, None
+    return True, None
 
 
 def add_category_unit_args(ap):
-    """给各平台 argparse.ArgumentParser 统一挂上单一类别画像参数。"""
-    ap.add_argument("--category-profile", choices=["", "beauty", "down_jacket", "digital", "home", "shoes"], default="",
-                    help="单一类别画像：shoes=鞋类, beauty=美妆个护, down_jacket=羽绒服, digital=数码, home=家居。"
-                         "启用后严格按商品标题过滤非本类商品，固定 category 列为类别名，细分小类写入 extra_json.sub_category")
+    """给各平台 argparse.ArgumentParser 统一挂上通用商品粒度与类别过滤参数（不含 --keywords，由各脚本自行定义）。"""
     ap.add_argument("--category-name", default="",
-                    help="写入 category 列的类别名（默认取画像 category_name，如 羽绒服 / 数码 / 家居 / 美妆个护）")
+                    help="写入 category 列的任意自定义类别名（如 露营装备 / 图书小说 / 宠物零食 等，不限定任何预设类别）。"
+                         "不填时 category 列自动归入通用一级大类")
+    ap.add_argument("--category-profile", default="",
+                    help="[兼容别名] 等价于 --category-name；已取消取值白名单，不绑定任何固定类别画像")
+    ap.add_argument("--include-words", default="",
+                    help="标题正向包含词（逗号分隔，支持 re:正则）。填了则商品标题须命中其一才保留，命中词写入 extra_json.sub_category；不填不按包含词过滤")
+    ap.add_argument("--exclude-words", default="",
+                    help="标题负向排除词（逗号分隔，支持 re:正则）。商品标题命中任一即过滤丢弃")
+    ap.add_argument("--keywords-file", default="",
+                    help="从 txt 文件读取自定义搜索关键词（一行一个或逗号分隔），与 --keywords 合并")
+    ap.add_argument("--include-default-keywords", action="store_true",
+                    help="在自定义关键词之外追加内置全品类词库。默认不追加：传了自定义 --keywords/--keywords-file 后只搜自定义词，不混入内置词")
     ap.add_argument("--max-pages-per-kw", type=int, default=24,
-                    help="单关键词搜索页数硬上限（默认 24 页，按画像/参数页窗口上限执行）")
+                    help="单关键词搜索页数硬上限（默认 24 页，页窗口逐步扩大至此上限）")
     return ap
+
+
+def resolve_category_args(args):
+    """从 argparse args 解析通用类别名、正/负向词与自定义关键词（--category-profile 仅作 --category-name 兼容别名）。"""
+    category_name = (getattr(args, "category_name", "") or "").strip()
+    legacy_prof = (getattr(args, "category_profile", "") or "").strip()
+    if not category_name and legacy_prof:
+        category_name = legacy_prof
+    include_words = parse_word_list(getattr(args, "include_words", "") or "")
+    exclude_words = parse_word_list(getattr(args, "exclude_words", "") or "")
+    custom_kws = parse_word_list(getattr(args, "keywords", "") or "")
+    kf = (getattr(args, "keywords_file", "") or "").strip()
+    if kf and os.path.exists(kf):
+        raw = open(kf, encoding="utf-8-sig").read()
+        for k in re.split(r"[,，\s]+", raw):
+            s = k.strip()
+            if s and s not in custom_kws:
+                custom_kws.append(s)
+    return {
+        "category_name": category_name,
+        "include_words": include_words,
+        "exclude_words": exclude_words,
+        "custom_kws": custom_kws,
+        "include_default_keywords": bool(getattr(args, "include_default_keywords", False)),
+    }
+
+
+def resolve_product_keyword_list(cat_opts, default_pool):
+    """自定义关键词优先级最高且不混入内置全品类词（除非显式 --include-default-keywords）；
+    未传自定义词但给了 --category-name 时用类别名本身搜索；两者都没有才回退内置全品类词库。"""
+    kws = list(cat_opts.get("custom_kws") or [])
+    if not kws and (cat_opts.get("category_name") or "").strip():
+        kws = [cat_opts["category_name"].strip()]
+    if not kws:
+        return list(default_pool)
+    if cat_opts.get("include_default_keywords"):
+        for k in default_pool:
+            if k not in kws:
+                kws.append(k)
+    return kws
 
 
 def ensure_spu_desc_and_image_disjoint(row):
@@ -255,8 +353,15 @@ def ensure_spu_desc_and_image_disjoint(row):
     return row
 
 
-def apply_profile_category(row, profile_key="", category_name="", kw="", full_path="", leaf_name=""):
-    """统一写入类别列并执行严格类目过滤。返回 True=保留该行，False=非目标类别应丢弃。"""
+def apply_generic_category(row, category_name="", kw="", full_path="", leaf_name="",
+                           include_words=None, exclude_words=None):
+    """通用类别标签写入与标题过滤。
+    返回 True=保留该行，False=命中排除词或未命中包含词应丢弃。
+    """
+    ok_c, matched = match_generic_category(row.get("product_title") or "",
+                                           include_words=include_words, exclude_words=exclude_words)
+    if not ok_c:
+        return False
     apply_l1_category(row, kw=kw or "", full_path=full_path, leaf_name=leaf_name)
     ensure_spu_desc_and_image_disjoint(row)
     ex = {}
@@ -266,20 +371,16 @@ def apply_profile_category(row, profile_key="", category_name="", kw="", full_pa
             ex = {}
     except Exception:
         ex = {}
-    if profile_key:
-        prof = CATEGORY_PROFILES[profile_key]
-        sub = match_category_profile(row.get("product_title") or "", row.get("spu_desc") or "", profile_key)
-        if not sub:
-            return False
-        row["category"] = (category_name or "").strip() or prof["category_name"]
-        ex["category_l1"] = prof["l1"]
-        ex["sub_category"] = sub
-        ex["target_category_profile"] = profile_key
-        ex["target_category_name"] = row["category"]
-    elif (category_name or "").strip():
-        row["category"] = category_name.strip()
-        ex["target_category_name"] = row["category"]
-        ex["category_l1"] = row["category"]
+    cname = (category_name or "").strip()
+    if cname:
+        row["category"] = cname
+        ex["target_category_name"] = cname
+    if matched:
+        ex["sub_category"] = matched
+    elif ex.get("sub_category") in (None, "", NA):
+        ex["sub_category"] = kw if kw else NA
     row["extra_json"] = json.dumps(ex, ensure_ascii=False)
     row["truth_label"] = NA
     return True
+
+

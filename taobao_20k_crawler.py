@@ -23,8 +23,8 @@
 
 安全与风控纪律（绝不突破）：
 - 全程 --mode browser + --attach-cdp 连接用户已登录的 Edge；不注入 Cookie 到新 profile、不用纯 Python mtop。
-- 全局导航限速：任意两次页面跳转/翻页点击间隔 >= --search-sleep（阶段1，默认 12s）或 --detail-sleep（阶段2，默认 10s）秒；
-  代码硬下限 SEARCH_MIN_SLEEP=8s、DETAIL_MIN_SLEEP=6s 不可调低（只能调高）。遵守用户“绝不改快导致账号风控”铁律。
+- 全局导航限速：任意两次页面跳转/翻页点击间隔 >= --search-sleep（阶段1，默认 22s）或 --detail-sleep（阶段2，默认 15s）秒；
+  代码硬下限 SEARCH_MIN_SLEEP=15s、DETAIL_MIN_SLEEP=12s 不可调低（只能调高）。配合真实 CDP 鼠标轨迹点击翻页，遵守“绝不改快导致账号风控”铁律。
 - 命中滑块、punish、login 跳转、RGV587 / FAIL_SYS_USER_VALIDATE 等风控信号：立即原子保存主表/副表/断点状态，退出码 2 停机，
   绝不自动绕过验证码、绝不重试硬刚。人工在 Edge 窗口完成滑块/重新登录后，原命令加 --resume 续跑。
 - 网络瞬时异常跳过该商品后续再试，不永久误判；连续异常 >= max_consecutive_errors（默认 15）视为全局网络/风控异常，停机退出码 2。
@@ -51,7 +51,7 @@ from urllib.parse import quote, urlparse, parse_qs
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import taobao_crawler as tb  # 复用已验证的解析、清洗、哈希、限速与风控类
-from category_profiles import CATEGORY_PROFILES, match_category_profile
+from category_utils import parse_word_list, match_generic_category
 
 NA = tb.NA
 FIELDS = tb.FIELDS
@@ -335,18 +335,17 @@ def parse_search_cards(html):
     return out
 
 
-def search_row(it, keyword, page_no, crawl_time, category_name=None, sub_category=None, profile_key=""):
+def search_row(it, keyword, page_no, crawl_time, category_name=None, sub_category=None, include_words=None, exclude_words=None):
     """列表页商品 -> 38 列商品行（评论字段如实为 NA / []，等阶段 2 原地补齐）。
-    指定 category_name（单一类别模式）时，category 固定写该分工类别名（如 美妆个护），
-    原始平台类目ID写 extra_json.category_id_raw，一级大类写 extra_json.category_l1，子类写 extra_json.sub_category。
+    指定 category_name（自定义类别模式）时，category 固定写该自定义类别名（任意类别均可），
+    原始平台类目ID写 extra_json.category_id_raw，一级大类写 extra_json.category_l1，细分标签写 extra_json.sub_category。
     """
     imgs = [it["img"]]
     tags = it.get("desc_tags") or []
     spu_desc = it["title"] if not tags else f"{it['title']} | 卖点：{'、'.join(tags)}"
-    prof = CATEGORY_PROFILES.get(profile_key) if profile_key else None
-    l1_cat = prof["l1"] if prof else infer_l1_category(it["title"], spu_desc, kw=keyword)
+    l1_cat = infer_l1_category(it["title"], spu_desc, kw=keyword)
     if category_name:
-        sub_now = sub_category or (match_category_profile(it["title"], spu_desc, profile_key) if profile_key else None)
+        sub_now = sub_category
         cat_val = category_name
     else:
         sub_now = None
@@ -385,7 +384,7 @@ def search_row(it, keyword, page_no, crawl_time, category_name=None, sub_categor
             "category_id_raw": NA,
             "category_l1": l1_cat,
             "sub_category": sub_now if sub_now else NA,
-            "target_category_profile": profile_key or NA,
+            "target_category_name": category_name or NA,
             "detail_enriched": False,
         }),
     })
@@ -516,7 +515,7 @@ def _norm_review_count(v):
 
 
 def enrich_row_with_detail(row, meta, item_id, rev, extra_meta, used_review_ids, extra_rows_out,
-                           category_name=None, sub_category=None, profile_key="", no_review=False):
+                           category_name=None, sub_category=None, include_words=None, exclude_words=None, no_review=False):
     """原地更新该商品行的详情字段；no_review=True 时绝不解析/写入任何评论，只补齐全部非评论字段。
     默认（no_review=False）保留第 1 条内嵌评论写主表、第 2 条写入副表 extra_rows_out 的旧逻辑。"""
     if extra_meta is None:
@@ -589,15 +588,15 @@ def enrich_row_with_detail(row, meta, item_id, rev, extra_meta, used_review_ids,
     raw_cat_id = meta.get("category") if meta.get("category") not in (None, NA, "") else NA
     extra_meta["category_id_raw"] = raw_cat_id
     src_kw = old_ex.get("source_keyword") or old_ex.get("search_keyword") or ""
+    ok_after, sub_after = match_generic_category(row.get("product_title") or "", include_words=include_words, exclude_words=exclude_words)
+    l1_after = infer_l1_category(row.get("product_title"), row.get("spu_desc") or "", kw=src_kw)
     if category_name:
         row["category"] = category_name
-        sub_after = match_category_profile(row.get("product_title"), row.get("spu_desc") or "", profile_key) if profile_key else None
         extra_meta["sub_category"] = sub_after or sub_category or old_ex.get("sub_category") or NA
-        extra_meta["category_consistent_after_detail"] = bool(sub_after)
-        if profile_key and profile_key in CATEGORY_PROFILES:
-            extra_meta["category_l1"] = CATEGORY_PROFILES[profile_key]["l1"]
+        extra_meta["category_consistent_after_detail"] = bool(ok_after) if (include_words or exclude_words) else True
     else:
-        row["category"] = infer_l1_category(row.get("product_title"), row.get("spu_desc") or "", kw=src_kw)
+        row["category"] = l1_after
+    extra_meta["category_l1"] = l1_after
     row["shop_id"] = meta.get("shop_id") if meta.get("shop_id") not in (None, NA, "") else row.get("shop_id", NA)
     row["shop_name"] = meta.get("shop_name") if meta.get("shop_name") not in (None, NA, "") else row.get("shop_name", NA)
     row["shop_star"] = meta.get("shop_star") if meta.get("shop_star") not in (None, NA, "") else row.get("shop_star", NA)
@@ -1232,18 +1231,23 @@ def main():
     ap.add_argument("--search-sleep", type=float, default=22.0, help=f"阶段1搜索页基础间隔秒数（加0~4s随机抖动+真实鼠标点击，硬下限 {SEARCH_MIN_SLEEP}s，只能调高）")
     ap.add_argument("--detail-sleep", type=float, default=15.0, help=f"阶段2详情页基础间隔秒数（加0~4s随机抖动+每15个长休，硬下限 {DETAIL_MIN_SLEEP}s；实测8s约20个即被踢登录，严禁调低）")
     ap.add_argument("--pages-per-kw", type=int, default=4, help="每个搜索关键词最多翻页数（避免单关键词深翻触发风控），默认 4")
-    ap.add_argument("--keywords", default="", help="逗号分隔自定义关键词；不传则用内置全品类关键词库")
+    ap.add_argument("--keywords", default="", help="逗号分隔自定义关键词。传了自定义关键词默认只搜自定义词（不混入内置全品类词）；不传时若给了 --category-name 则用类别名搜索，否则用内置全品类词库")
     ap.add_argument("--keywords-file", default="", help="可选：从 txt 追加关键词（一行一个或逗号分隔）")
     ap.add_argument("--out", default="taobao_products_20000.csv", help="主表 CSV（每行唯一 spu_id；已存在须 --resume 或 --overwrite）")
     ap.add_argument("--extra-reviews-out", default="", help="副表 CSV：存内嵌评论第 2 条起的额外真实评论（默认 <out去掉.csv>_extra_reviews.csv）")
     ap.add_argument("--state-file", default="", help="断点状态 JSON 路径（默认 <out去掉.csv>_runstate.json）")
     ap.add_argument("--resume", action="store_true", help="从主表 CSV 与状态 JSON 恢复继续采集")
     ap.add_argument("--overwrite", action="store_true", help="显式清空旧主表重采（建议换新 --out 文件名）")
-    ap.add_argument("--category-profile", choices=["", "beauty", "down_jacket", "digital", "home", "shoes"], default="",
-                    help="单一类别画像（默认空=全品类）：shoes=鞋类, beauty=美妆个护, down_jacket=羽绒服, digital=数码, home=家居。"
-                         "启用后严格按标题过滤非本类商品、固定 category 列、关键词跨子类轮转并自动扩大页窗口")
     ap.add_argument("--category-name", default="",
-                    help="写入 category 列的类别标签名（默认取画像的 category_name，如 美妆个护 / 羽绒服 / 数码 / 家居）")
+                    help="写入 category 列的任意自定义类别名（不限任何预设类别）。不填则按内置 15 个通用一级大类自动推断")
+    ap.add_argument("--category-profile", default="",
+                    help="[兼容别名] 等价于 --category-name；已取消取值白名单，不绑定任何固定类别画像")
+    ap.add_argument("--include-words", default="",
+                    help="标题正向包含词（逗号分隔，支持 re:正则）。填了则商品标题须命中其一才保留，命中词写入 extra_json.sub_category；不填不按包含词过滤")
+    ap.add_argument("--exclude-words", default="",
+                    help="标题负向排除词（逗号分隔，支持 re:正则）。商品标题命中任一即过滤丢弃")
+    ap.add_argument("--include-default-keywords", action="store_true",
+                    help="传了自定义 --keywords/--keywords-file 后仍追加内置全品类关键词库（默认不追加，只搜自定义关键词）")
     ap.add_argument("--max-pages-per-kw", type=int, default=24,
                     help="单关键词页窗口自动扩大的硬上限页码（默认 24，每次按 --pages-per-kw 步长扩窗）")
     ap.add_argument("--kw-batch-pages", type=int, default=4,
@@ -1253,9 +1257,9 @@ def main():
                          "阶段2仍逐个打开详情页补齐商品图/描述/价格/划线价/SKU图/规格属性/店铺/发货地/累计销量统计等非评论字段")
     args = ap.parse_args()
 
-    profile_key = args.category_profile
-    profile = CATEGORY_PROFILES.get(profile_key) if profile_key else None
-    category_name = (args.category_name.strip() or (profile["category_name"] if profile else "")) if (profile or args.category_name.strip()) else None
+    category_name = (args.category_name.strip() or args.category_profile.strip()) or None
+    include_words = parse_word_list(args.include_words)
+    exclude_words = parse_word_list(args.exclude_words)
 
     base_noext = os.path.splitext(args.out)[0]
     extra_out = args.extra_reviews_out or (base_noext + "_extra_reviews.csv")
@@ -1293,7 +1297,7 @@ def main():
         "kw_exhausted": [],          # 已耗尽关键词列表
         "page_cap": args.pages_per_kw,
         "total_cards_seen": 0,
-        "filtered_out_by_profile": 0,
+        "filtered_out_by_title_rule": 0,
         "duplicate_spu_skipped": 0,
         "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -1310,17 +1314,25 @@ def main():
     for x in (state.get("used_review_ids") or []):
         used_review_ids.add(x)
 
-    if args.keywords:
-        _raw_kws = args.keywords.split(",")
-    elif profile:
-        _raw_kws = profile["keywords"]
-    else:
-        _raw_kws = DEFAULT_KEYWORDS
-    keywords = list(dict.fromkeys(k.strip() for k in _raw_kws if k and k.strip()))
+    custom_kws = parse_word_list(args.keywords)
     if args.keywords_file and os.path.exists(args.keywords_file):
-        for k in re.split(r"[,\s]+", open(args.keywords_file, encoding="utf-8-sig").read()):
-            if k.strip() and k.strip() not in keywords:
-                keywords.append(k.strip())
+        for k in parse_word_list(open(args.keywords_file, encoding="utf-8-sig").read()):
+            if k not in custom_kws:
+                custom_kws.append(k)
+    if custom_kws:
+        keywords = list(custom_kws)
+        if args.include_default_keywords:
+            for k in DEFAULT_KEYWORDS:
+                if k not in keywords:
+                    keywords.append(k)
+    elif category_name:
+        keywords = [category_name]
+        if args.include_default_keywords:
+            for k in DEFAULT_KEYWORDS:
+                if k not in keywords:
+                    keywords.append(k)
+    else:
+        keywords = list(dict.fromkeys(DEFAULT_KEYWORDS))
 
     prevent_sleep(True)
     t0 = time.time()
@@ -1374,7 +1386,7 @@ def main():
 
         # ---------- 阶段 1：极速列表三核心保底（跨关键词轮转均衡 + 页窗口自动扩张） ----------
         if args.phase in ("all", "discover") and not state.get("phase1_done") and len(main_rows) < args.target_products:
-            mode_desc = f"单一类别【{category_name}】(画像 {profile_key or '自定义关键词+类目过滤'})" if category_name else "全品类"
+            mode_desc = f"指定类别【{category_name}】" if category_name else ("标题规则过滤模式" if (include_words or exclude_words) else "全品类")
             print(f"[阶段1启动] 模式：{mode_desc}；目标 {args.target_products} 个唯一商品三核心保底；"
                   f"关键词库 {len(keywords)} 个，初始页窗口 {args.pages_per_kw} 页（耗尽后自动扩窗至硬上限 {args.max_pages_per_kw} 页），"
                   f"翻页基础间隔 {client.search_sleep:.1f}s + 0~4s 随机抖动 + 每15页长休", flush=True)
@@ -1439,21 +1451,22 @@ def main():
                         crawl_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                         for it in items:
                             iid = it["spu_id"]
-                            sub_cat = None
-                            if profile:
-                                sub_cat = match_category_profile(it["title"], "", profile_key)
-                                state["total_cards_seen"] = int(state.get("total_cards_seen", 0)) + 1
-                                if not sub_cat:
-                                    filt_out += 1
-                                    state["filtered_out_by_profile"] = int(state.get("filtered_out_by_profile", 0)) + 1
-                                    continue
+                            ok_c, sub_cat = match_generic_category(it["title"], include_words=include_words, exclude_words=exclude_words)
+                            state["total_cards_seen"] = int(state.get("total_cards_seen", 0)) + 1
+                            if not ok_c:
+                                filt_out += 1
+                                state["filtered_out_by_title_rule"] = int(state.get("filtered_out_by_title_rule", state.get("filtered_out_by_profile", 0))) + 1
+                                continue
+                            if category_name and not sub_cat:
+                                sub_cat = kw
                             if iid in row_idx_by_spu:
                                 dup_skip += 1
                                 continue
                             if iid in state["reserve_ids"]:
                                 continue
                             r = search_row(it, kw, p_no, crawl_time,
-                                           category_name=category_name, sub_category=sub_cat, profile_key=profile_key)
+                                           category_name=category_name, sub_category=sub_cat,
+                                           include_words=include_words, exclude_words=exclude_words)
                             if len(main_rows) < args.target_products:
                                 row_idx_by_spu[iid] = len(main_rows)
                                 main_rows.append(r)
@@ -1463,7 +1476,7 @@ def main():
                                 state["reserve_ids"].append(iid)
 
                         print(f"  [搜索] {kw} p{p_no}: 卡片 {len(items)} 个"
-                              + (f"，非本类过滤 {filt_out}" if profile else "")
+                              + (f"，标题规则过滤 {filt_out}" if (include_words or exclude_words) else "")
                               + f"，跨词重复 {dup_skip}，主表新增 {added}，累计 {len(main_rows)}/{args.target_products}"
                               f"（页窗口 {page_cap}，已耗尽词 {len(exhausted_kws)}）", flush=True)
                         flush_all()
@@ -1507,13 +1520,14 @@ def main():
                 imgs0 = (cmeta.get("spu_images") or [None])[0]
                 if not imgs0:
                     return None
-                sub_now = match_category_profile(cmeta["title"], "", profile_key) if profile_key else None
-                if profile_key and not sub_now:
+                ok_c, sub_now = match_generic_category(cmeta["title"], include_words=include_words, exclude_words=exclude_words)
+                if (include_words or exclude_words) and not ok_c:
                     return None
                 new_r = search_row({"spu_id": cid, "title": cmeta["title"], "price": cmeta["price"],
                                     "img": imgs0, "shop": cmeta.get("shop_name") or NA, "desc_tags": []},
                                    "detail_enrich_append", 1, datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                   category_name=category_name, sub_category=sub_now, profile_key=profile_key)
+                                   category_name=category_name, sub_category=sub_now,
+                                   include_words=include_words, exclude_words=exclude_words)
                 row_idx_by_spu[cid] = len(main_rows)
                 main_rows.append(new_r)
                 return row_idx_by_spu[cid]
@@ -1531,7 +1545,8 @@ def main():
                                 for it2 in its2 or []:
                                     if it2["spu_id"] in row_idx_by_spu or it2["spu_id"] in state["reserve_ids"]:
                                         continue
-                                    if profile_key and not match_category_profile(it2["title"], "", profile_key):
+                                    ok2, _ = match_generic_category(it2["title"], include_words=include_words, exclude_words=exclude_words)
+                                    if not ok2:
                                         continue
                                     state["reserve_ids"].append(it2["spu_id"])
                                     added_res += 1
@@ -1566,15 +1581,16 @@ def main():
                         except Exception:
                             cmeta = None
                         if cmeta and not cmeta.get("_invalid_meta"):
-                            sub_now = match_category_profile(cmeta["title"], "", profile_key) if profile_key else None
-                            if profile_key and not sub_now:
-                                print(f"  [阶段2补位过滤] 候选 {cid} 详情标题不属于【{category_name}】，跳过不凑数", flush=True)
+                            ok_d, sub_now = match_generic_category(cmeta["title"], include_words=include_words, exclude_words=exclude_words)
+                            if (include_words or exclude_words) and not ok_d:
+                                print(f"  [阶段2补位过滤] 候选 {cid} 详情标题不符合包含/排除词规则，跳过不凑数", flush=True)
                                 continue
                             idx_new = ensure_main_row_from_candidate(cid, cmeta)
                             if idx_new is None:
                                 continue
                             enrich_row_with_detail(main_rows[idx_new], cmeta, cid, cres, {}, used_review_ids, extra_rows,
-                                                   category_name=category_name, sub_category=sub_now, profile_key=profile_key,
+                                                   category_name=category_name, sub_category=sub_now,
+                                                   include_words=include_words, exclude_words=exclude_words,
                                                    no_review=args.no_review)
                             enriched_set.add(cid)
                             state["total_phase2_enriched"] = int(state.get("total_phase2_enriched", 0)) + 1
@@ -1629,7 +1645,8 @@ def main():
                     continue
 
                 enrich_row_with_detail(row, meta, iid, res, {}, used_review_ids, extra_rows,
-                                       category_name=category_name, sub_category=None, profile_key=profile_key,
+                                       category_name=category_name, sub_category=None,
+                                       include_words=include_words, exclude_words=exclude_words,
                                        no_review=args.no_review)
                 enriched_set.add(iid)
                 state["total_phase2_enriched"] = int(state.get("total_phase2_enriched", 0)) + 1
