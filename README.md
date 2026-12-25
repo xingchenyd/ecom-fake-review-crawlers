@@ -39,7 +39,7 @@
 3. **商品图与买家秀图严格分离（0 URL 重叠）**：`review_image_urls` 里的图绝不混入 `spu_image_urls`/`sku_image_urls`（无买家秀图时统一填 `"[]"`）。
 4. **`truth_label` 恒为 `NA`**：爬取阶段**绝不写真假标签**（0/1/2/3 都留给后续人工与模型标注阶段）。
 5. **绝不伪造数据、不用公开数据集补齐**：所有记录必须实时来自平台接口/页面。
-6. **限速只许调高、绝不调低**：唯品会 `--sleep` 建议 `4`（代码硬下限 `3.0s`）、当当 `--sleep` 建议 `4`（硬下限 `2.0s`）、闲鱼 `--sleep` 建议 `4`（硬下限 `2.0s`）、淘宝 `--search-sleep 15 --detail-sleep 15`（硬下限 `12s`）。不要改源码里的 `SAFE_MIN_SLEEP` 常量去提速。
+6. **限速只许调高、绝不调低**：唯品会 `--sleep` 建议 `4`（代码硬下限 `3.0s`）、当当 `--sleep` 建议 `4`（硬下限 `2.0s`）、闲鱼 `--sleep` 建议 `4`（硬下限 `2.0s`）、淘宝 `--search-sleep 22`（搜索硬下限 `15s`）`--detail-sleep 15`（详情硬下限 `12s`）。不要改源码里的 `SAFE_MIN_SLEEP` / `SEARCH_MIN_SLEEP` / `DETAIL_MIN_SLEEP` 常量去提速。
 7. **风控即停，绝不硬刚**：遇到滑块、`TFS`、`RGV587`、被踢回登录页、连续网络异常，脚本**立即原子保存断点并停止（退出码 `2`）**。不要写循环脚本自动重启硬刚，不用打码平台绕过。人工在对应浏览器完成验证/重新登录后，**在原命令后加 `--resume`** 续跑。
 8. **防误覆盖（退出码 4）**：`--out` 文件已存在且非空时，不加 `--resume` 或 `--overwrite` 脚本会拒绝执行（退出码 `4`），保护旧成果。**想接着采就加 `--resume`，想换一批就换新的 `--out` 文件名，不要随便 `--overwrite`。**
 9. **绝对不要用 Excel 打开 CSV 后再「另存为 CSV」**：19 位 `spu_id`/`review_id` 会被转成科学计数法永久损坏精度。要看数据请转 `.xlsx` 副本查看，原 CSV 不动。合并多个文件用 `python verify_output.py --merge a.csv b.csv --unit product --out merged.csv`（按 `spu_id` 去重）。
@@ -118,19 +118,19 @@ python xianyu_crawler.py --state xianyu_login_state.json --unit product --target
 # 1) 用独立 user-data-dir 启动带 9222 调试端口的 Edge 并手动扫码登录淘宝（登录态不注入其它浏览器）
 # 2) 启动两阶段采集（鞋类 2 万、--no-review 不爬评论、详情页补齐全部非评论字段）
 python taobao_20k_crawler.py --category-profile shoes --category-name 鞋类 --target-products 20000 --phase all \
-  --no-review --search-sleep 15 --detail-sleep 15 --pages-per-kw 4 --kw-batch-pages 4 --max-pages-per-kw 24 \
+  --no-review --search-sleep 22 --detail-sleep 15 --pages-per-kw 4 --kw-batch-pages 4 --max-pages-per-kw 24 \
   --attach-cdp http://127.0.0.1:9222 --out taobao_shoes_20000.csv
 
 # 断点续跑（务必保留 --no-review 与 --resume，二者缺一不可）：
 python taobao_20k_crawler.py --category-profile shoes --category-name 鞋类 --target-products 20000 --phase all \
-  --no-review --search-sleep 15 --detail-sleep 15 --pages-per-kw 4 --kw-batch-pages 4 --max-pages-per-kw 24 \
+  --no-review --search-sleep 22 --detail-sleep 15 --pages-per-kw 4 --kw-batch-pages 4 --max-pages-per-kw 24 \
   --attach-cdp http://127.0.0.1:9222 --out taobao_shoes_20000.csv --resume
 ```
 - **`--no-review` 模式口径（组长鞋类专用）**：
   - **绝不采集评论**：所有评论字段（`review_id/review_text/review_date/review_time/review_like_count/user_id/user_nick` 等 13 列）严格保持 `NA`，`review_image_urls` 按契约固定为 `"[]"`，**不生成评论副表 CSV**，验收时**不要加 `--require-review`**。
   - **非评论字段尽量爬全（三核心仍 100% 保底）**：阶段 1 从搜索卡片拿标题、精确价格、商品主图原图、店铺名、卖点、销量文本（基础字段已可立即验收 PASS）；阶段 2 逐个打开详情页离线解析内嵌 JSON，原地补齐 `price`、`original_price`（划线价）、`spu_image_urls`（多主图）、`sku_image_urls`（SKU 颜色图）、`product_attrs`（颜色/尺码/材质等规格 JSON + 卖点标签）、`spu_desc`（标题+副标题卖点+规格+服务保障）、`sku_desc`（真实规格名与可选值，非评论已购文本）、`sku_id`、`shop_id/shop_name/shop_star/ship_from`、`spu_review_count`（商品公开累计评价总数，属商品级统计非评论内容）、`image_flags`（主图/SKU 图数量结构统计）及 `extra_json` 扩展（`sub_category`、`category_id_raw`、`dsr`、SKU 颜色图映射 `sku_color_images`、各规格价格分布 `sku_price_min/max/sku_price_map_sample`、发货时效 `aging_desc` 等）。判假建模可直接用 `extra_json.sku_price_min` 识别“标题写大牌鞋、详情挂低价鞋带配件 SKU”的低价引流造假特征。此外还会补充 `extra_json` 扩展非评论特征：SKU 价格区间与分布（`sku_price_min/sku_price_max/sku_price_map_sample`）、颜色与 SKU 图一一映射 `sku_color_images`、SKU 总库存 `total_stock_qty`、运费承担方式 `shipping_fee_desc`、商品地区 `item_region`、销量文本 `sales_volume_text`、吊牌原价回退（`original_price` 缺省时取 `pcBuyParams.current_price` 中严格大于现价的吊牌价）与原始类目 ID `category_id_raw`（`rootCatId`）。
   - 若其它类别需要带真实评论，去掉 `--no-review` 即可恢复默认的评论富化模式。
-- 阶段 1 采用 `--kw-batch-pages 4` 连续顺序翻页（每个关键词一次访问顺序抓 4 页再轮转下一关键词，关键词已按 11 个子类桶交错，兼顾子类均衡与导航效率，避免跨词来回切换反复从第 1 页重翻造成大量无效请求）；每次翻页间隔仍严格 `>= --search-sleep`（15s + 0~4s 抖动 + 每 15 页长休 45~75s）。
+- 阶段 1 采用 `--kw-batch-pages 4` 连续顺序翻页（每个关键词一次访问顺序抓 4 页再轮转下一关键词，关键词已按 11 个子类桶交错，兼顾子类均衡与导航效率，避免跨词来回切换反复从第 1 页重翻造成大量无效请求）；翻页一律使用**带鼠标轨迹与滚动浏览的真实 CDP 鼠标点击**（`isTrusted=true`，不用 JS 合成 `click()`），每次翻页间隔 `--search-sleep` **默认 22s（硬下限已上调至 15s）** + 0~4s 抖动 + 每 15 页长休 45~75s。若出现滑块弹窗（可见 `punish` iframe），脚本立即停机退出码 2（绝不自动绕过），**请人工在对应搜索标签页手动拖动完成滑块、确认商品列表恢复显示后**再加 `--resume` 续跑。
 - 淘宝详情页风控很敏感（实测 8s 间隔连续打开约 20 个商品即触发踢登录），故 `--detail-sleep` 硬下限 `12s`、默认 `15s` 加随机抖动和每 15 个长休 60~120s，绝不调低。
 
 ### E. 交付前统一验收（必须通过！）

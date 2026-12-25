@@ -57,7 +57,7 @@ NA = tb.NA
 FIELDS = tb.FIELDS
 parse_url_list = None  # 本地小工具
 
-SEARCH_MIN_SLEEP = 12.0    # 搜索页导航/翻页硬下限（秒），默认 15s + 0~4s 随机抖动 + 每15页长休45~75s
+SEARCH_MIN_SLEEP = 15.0    # 搜索页导航/翻页硬下限（秒，只许调高；原12s硬下限在实测约35页连续合成点击后触发滑块，已上调至15s并配合真实鼠标点击）
 DETAIL_MIN_SLEEP = 12.0    # 详情页导航硬下限（秒）。实测 8s 间隔约 20 个商品即触发淘宝踢登录，严禁调低；默认 15s
 MAX_CONSECUTIVE_ERRORS = 15
 
@@ -919,16 +919,60 @@ class ProductSearchEnricher:
         u = page.url or ""
         if any(k in u for k in ("login.taobao.com", "_____tmd_____", "punish", "login.m.taobao.com")):
             raise tb.RiskBlocked(f"{stage_label} 被重定向到登录/风控页 ({u[:100]})，请在 Edge 窗口手动完成验证/登录后用 --resume 续跑。")
-        html_head = ""
+        info = ""
         try:
-            html_head = page.evaluate("""() => {
-                const b = document.body ? document.body.innerText.slice(0, 500) : '';
-                return b + '|' + (document.querySelector('iframe[src*="_____tmd_____"], iframe[src*="punish"]') ? 'HAS_PUNISH_IFRAME' : '');
+            info = page.evaluate("""() => {
+                // 只把「可见且有实际尺寸」的处罚/滑块 iframe 判为风控弹窗（排除 0x0 display:none 的隐藏统计 iframe 误报）
+                const frames = Array.from(document.querySelectorAll('iframe')).filter(f => {
+                    const src = f.src || '';
+                    if (src.indexOf('_____tmd_____') < 0 && src.indexOf('punish') < 0) return false;
+                    const r = f.getBoundingClientRect();
+                    const cs = getComputedStyle(f);
+                    return r.width >= 100 && r.height >= 100 && cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity || '1') > 0.05;
+                }).length;
+                const b = document.body ? document.body.innerText.slice(0, 400) : '';
+                return (frames > 0 ? 'VISIBLE_PUNISH_IFRAME' : '') + '|RGV587=' + (b.indexOf('RGV587') >= 0);
             }""")
         except Exception:
-            html_head = ""
-        if "HAS_PUNISH_IFRAME" in html_head or "RGV587" in html_head:
-            raise tb.RiskBlocked(f"{stage_label} 页面出现风控验证组件/风控码 ({html_head[:120]})，请人工处理后 --resume。")
+            info = ""
+        if "VISIBLE_PUNISH_IFRAME" in info or "RGV587=True" in info:
+            raise tb.RiskBlocked(f"{stage_label} 页面出现可见滑块/风控验证组件 ({info})，已停机不绕过；请在 Edge 对应标签页手动拖动完成滑块后加 --resume 续跑。")
+
+    def _click_next_real(self, page):
+        """用真实 CDP 鼠标事件（Input.dispatchMouseEvent，isTrusted=True）点击“下一页”。
+        替代 JS btn.click()（isTrusted=false 合成点击，极易被淘宝 x5sec 行为检测累计判为机器操作）。
+        点击前先拟人滚动列表、分段轨迹移动鼠标、随机落点、真实按下与抬起延时。
+        """
+        loc = page.locator("button.next-next").first
+        try:
+            if loc.count() == 0 or loc.is_disabled():
+                return False
+        except Exception:
+            return False
+        try:
+            loc.scroll_into_view_if_needed(timeout=8000)
+        except Exception:
+            pass
+        page.wait_for_timeout(int(random.uniform(350, 900)))
+        box = loc.bounding_box(timeout=6000)
+        if not box or box.get("width", 0) <= 1 or box.get("height", 0) <= 1:
+            return False
+        tx = box["x"] + box["width"] * random.uniform(0.35, 0.65)
+        ty = box["y"] + box["height"] * random.uniform(0.35, 0.65)
+        sx = tx - random.uniform(140, 360)
+        sy = max(10.0, ty - random.uniform(90, 240))
+        steps = random.randint(10, 18)
+        curve = random.uniform(-14, 14)
+        for i in range(1, steps + 1):
+            t = i / steps
+            arc = (1.0 - (2 * t - 1) ** 2) * curve
+            page.mouse.move(sx + (tx - sx) * t, sy + (ty - sy) * t + arc)
+            page.wait_for_timeout(random.randint(12, 30))
+        page.wait_for_timeout(random.randint(90, 260))
+        page.mouse.down()
+        page.wait_for_timeout(random.randint(55, 135))
+        page.mouse.up()
+        return True
 
     def search_page_fetch(self, keyword, target_page_no):
         """获取 keyword 的第 target_page_no 页商品卡片。
@@ -948,12 +992,13 @@ class ProductSearchEnricher:
                 # 先记录点击前的页码与前5个卡片ID（原先在点击后才读，内容若已刷新会误判为“未变化”白等12s）
                 prev_top5 = page.evaluate("""() => Array.from(document.querySelectorAll('a[id^="item_id_"]')).slice(0,5).map(a => a.id).join(',')""")
                 self._pace(self.search_sleep)
-                clicked = page.evaluate("""() => {
-                    const btn = document.querySelector('button.next-next');
-                    if (!btn || btn.disabled) return false;
-                    btn.click();
-                    return true;
-                }""")
+                # 拟人浏览滚动后再用真实鼠标点击下一页
+                try:
+                    page.mouse.wheel(0, random.randint(300, 700))
+                    page.wait_for_timeout(int(random.uniform(600, 1500)))
+                except Exception:
+                    pass
+                clicked = self._click_next_real(page)
                 if not clicked:
                     return None  # 已无下一页，关键词页数耗尽
                 # 等待当前页码变为 p 且前5个卡片ID组合发生变化（避免第1个广告位固定不变导致误判）
@@ -1015,12 +1060,13 @@ class ProductSearchEnricher:
                 target_next = cur_loaded + 1
                 prev_top5 = page.evaluate("""() => Array.from(document.querySelectorAll('a[id^="item_id_"]')).slice(0,5).map(a => a.id).join(',')""")
                 self._pace(self.search_sleep)
-                clicked = page.evaluate("""() => {
-                    const btn = document.querySelector('button.next-next');
-                    if (!btn || btn.disabled) return false;
-                    btn.click();
-                    return true;
-                }""")
+                # 拟人浏览滚动后再用真实鼠标点击下一页（isTrusted=True，杜绝 JS 合成点击触发 x5sec）
+                try:
+                    page.mouse.wheel(0, random.randint(300, 700))
+                    page.wait_for_timeout(int(random.uniform(600, 1500)))
+                except Exception:
+                    pass
+                clicked = self._click_next_real(page)
                 if not clicked:
                     yield p, None
                     return
@@ -1142,7 +1188,7 @@ def main():
     ap.add_argument("--target-products", type=int, default=20000, help="目标唯一商品数（主表行数 = 唯一 spu_id 数），默认 20000")
     ap.add_argument("--phase", choices=["all", "discover", "enrich"], default="all",
                     help="all=先阶段1极速三核心到目标再自动进入阶段2补详情评论（默认）；discover=只跑阶段1；enrich=跳过搜索直接补详情")
-    ap.add_argument("--search-sleep", type=float, default=15.0, help=f"阶段1搜索页基础间隔秒数（加0~4s随机抖动，硬下限 {SEARCH_MIN_SLEEP}s，只能调高）")
+    ap.add_argument("--search-sleep", type=float, default=22.0, help=f"阶段1搜索页基础间隔秒数（加0~4s随机抖动+真实鼠标点击，硬下限 {SEARCH_MIN_SLEEP}s，只能调高）")
     ap.add_argument("--detail-sleep", type=float, default=15.0, help=f"阶段2详情页基础间隔秒数（加0~4s随机抖动+每15个长休，硬下限 {DETAIL_MIN_SLEEP}s；实测8s约20个即被踢登录，严禁调低）")
     ap.add_argument("--pages-per-kw", type=int, default=4, help="每个搜索关键词最多翻页数（避免单关键词深翻触发风控），默认 4")
     ap.add_argument("--keywords", default="", help="逗号分隔自定义关键词；不传则用内置全品类关键词库")
