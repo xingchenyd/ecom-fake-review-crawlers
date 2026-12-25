@@ -216,8 +216,8 @@ from category_profiles import CATEGORY_PROFILES, match_category_profile
 
 def add_category_unit_args(ap):
     """给各平台 argparse.ArgumentParser 统一挂上单一类别画像参数。"""
-    ap.add_argument("--category-profile", choices=["", "beauty", "down_jacket", "digital", "home"], default="",
-                    help="单一类别画像：beauty=美妆个护, down_jacket=羽绒服, digital=数码, home=家居。"
+    ap.add_argument("--category-profile", choices=["", "beauty", "down_jacket", "digital", "home", "shoes"], default="",
+                    help="单一类别画像：shoes=鞋类, beauty=美妆个护, down_jacket=羽绒服, digital=数码, home=家居。"
                          "启用后严格按商品标题过滤非本类商品，固定 category 列为类别名，细分小类写入 extra_json.sub_category")
     ap.add_argument("--category-name", default="",
                     help="写入 category 列的类别名（默认取画像 category_name，如 羽绒服 / 数码 / 家居 / 美妆个护）")

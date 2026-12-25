@@ -22,11 +22,12 @@
 | `羽绒服` | `down_jacket` | 组员 A | 羽绒服外套（长款/短款/轻薄/儿童/鹅绒鸭绒等） | 羽绒被、羽绒枕、羽绒裤（归家居）、羽绒马甲、羽绒服清洗剂 |
 | `数码` | `digital` | 组员 B | 3C 数码（手机/耳机/电脑/平板/智能手表/相机/无人机/键鼠/充电配件） | 大家电与小家电（冰箱/洗衣机/电饭煲/吹风机/电风扇等）、手机维修零件 |
 | `家居` | `home` | 组员 C | 家居日用/收纳/餐厨锅具/水杯水壶/家纺床品/窗帘地毯/家清纸品/家居香薰 | 个人洗护（洗发水/沐浴露/牙膏/护肤品归美妆个护）、羽绒服、家电、数码 |
-| `美妆个护` | `beauty` | 组长（淘宝） | 有品牌包装的彩妆/护肤/香水/个人洗护（洗发护发/沐浴/口腔） | 化妆品收纳盒/空瓶分装/纯化妆工具/美容仪器/家居香薰/洗衣液 |
+| `鞋类` | `shoes` | 组长（淘宝） | 所有鞋类（跑步/板鞋帆布/老爹/皮鞋乐福/高跟单鞋/靴子/凉鞋/拖鞋洞洞鞋/户外登山/篮足羽网专项/童鞋学步/布鞋老人鞋/雨鞋劳保舞蹈鞋） | 鞋垫、鞋带、鞋油鞋刷、鞋盒鞋架鞋柜、烘鞋器、修鞋补鞋胶水配件、袜子（袜子鞋除外）、鞋花配饰、除臭喷雾 |
+| `美妆个护`（备用画像） | `beauty` | 备用（代码已保留，画像仍可用） | 有品牌包装的彩妆/护肤/香水/个人洗护（洗发护发/沐浴/口腔） | 化妆品收纳盒/空瓶分装/纯化妆工具/美容仪器/家居香薰/洗衣液 |
 
 **`category` 与类别元数据口径（为了四人数据能直接合并训练模型）**：
-- `category` 列固定写上面的分工类别名（如 `羽绒服`、`数码`、`家居`、`美妆个护`），**不要**写成 15 大类宽口径或平台数字 ID，这样合并后 `groupby('category')` 就直接对应四个人的类别。
-- 细分小类（如 `口红唇釉`、`精华`、`长款羽绒服`、`耳机音频` 等）写在 **`extra_json.sub_category`**。
+- `category` 列固定写上面的分工类别名（当前四人合并口径为 `鞋类`、`羽绒服`、`数码`、`家居`），**不要**写成 15 大类宽口径或平台数字 ID，这样合并后 `groupby('category')` 就直接对应四个人的类别。
+- 细分小类（如 `跑步鞋`、`靴子`、`板鞋帆布鞋`、`长款羽绒服`、`耳机音频` 等）写在 **`extra_json.sub_category`**。
 - 统一 15 个中文一级大类写在 **`extra_json.category_l1`**；平台原始类目 ID 或原始类目名备份在 **`extra_json.category_id_raw`**（当当完整中文类目路径还在 `extra_json.category_full_path`）。
 - 脚本内置严格标题过滤：非本类商品、收纳盒、空瓶、维修零件、图书（非本组类别）等一律不写入主表。**平台该类别真实候选不足 2 万时，脚本会保存真实数量并以退出码 3 结束——绝不拿其它类别凑数，你也绝不允许手工改数据凑数。**
 
@@ -62,7 +63,7 @@ python test_product_unit_offline.py
 
 ### D. 各平台正式采集命令（按你拿到的【平台 + 类别画像】选对应小节）
 
-把下文 `<PROFILE>` 换成你的类别画像（`down_jacket` / `digital` / `home` / `beauty`），`<CATEGORY_CN>` 换成类别中文名（`羽绒服` / `数码` / `家居` / `美妆个护`），`<PLAT>` 换成平台名（`vip` / `dangdang` / `xianyu` / `taobao`）。建议输出统一命名为 `<PLAT>_<PROFILE>_20000.csv`（例如 `vip_down_jacket_20000.csv`）。
+把下文 `<PROFILE>` 换成你的类别画像（`down_jacket` / `digital` / `home` / `shoes`；`beauty` 备用），`<CATEGORY_CN>` 换成类别中文名（`羽绒服` / `数码` / `家居` / `鞋类`），`<PLAT>` 换成平台名（`vip` / `dangdang` / `xianyu` / `taobao`）。建议输出统一命名为 `<PLAT>_<PROFILE>_20000.csv`（例如 `vip_down_jacket_20000.csv`）。
 
 #### D.1 唯品会（`vip`，需扫码登录）
 ```bash
@@ -112,18 +113,25 @@ python xianyu_crawler.py --state xianyu_login_state.json --unit product --target
   - 闲鱼**没有商品级评论区**，评价挂在**卖家**名下（`extra_json.review_source="seller_trade_rate"`，`cardData.itemId=0`）。商品模式只附带该卖家评价中 **全局未使用过** 的 1 条真实评价，保证非 `NA` 的 `review_id` 绝不重复；卖家的评价被前序商品用完后，后续同卖家商品行的评论字段如实填 `NA`（`extra_json.review_attached=false`），绝不把一条评价复制到多个商品凑数。做真假模型时请把 `review_text`/`review_rating` 理解为**卖家信誉特征**而非该商品的买家反馈！
   - 卖家城市已补存到 **`extra_json.seller_city`**（发布地/发货地在 `ship_from` 与 `extra_json.publish_city`）；卖家昵称在 `shop_name`（`shop_id` 为卖家 ID）；发布时间/浏览数/想要数/收藏数/运费/商品状态分别在 `extra_json.publish_time / browse_cnt / want_cnt / collect_cnt / transport_fee / item_status`；品牌型号属性在 `product_attrs`（已修复为**合法 JSON 对象**）；`review_date`/`review_time` 已规范为 `YYYY-MM-DD` / `HH:MM:SS`。
 
-#### D.4 淘宝（`taobao`，独立专用 Edge + CDP，组长在用）
+#### D.4 淘宝（`taobao`，独立专用 Edge + CDP，组长当前负责「鞋类 2 万、不爬评论」）
 ```bash
 # 1) 用独立 user-data-dir 启动带 9222 调试端口的 Edge 并手动扫码登录淘宝（登录态不注入其它浏览器）
-# 2) 启动两阶段采集（阶段 1 搜索卡片快速保底 2 万个三核心商品；阶段 2 安全限速滚动补详情与内嵌 rateVO 真实评论）
-python taobao_20k_crawler.py --category-profile beauty --target-products 20000 --phase all \
-  --search-sleep 15 --detail-sleep 15 --attach-cdp http://127.0.0.1:9222 --out taobao_beauty_20000.csv
+# 2) 启动两阶段采集（鞋类 2 万、--no-review 不爬评论、详情页补齐全部非评论字段）
+python taobao_20k_crawler.py --category-profile shoes --category-name 鞋类 --target-products 20000 --phase all \
+  --no-review --search-sleep 15 --detail-sleep 15 --pages-per-kw 4 --kw-batch-pages 4 --max-pages-per-kw 24 \
+  --attach-cdp http://127.0.0.1:9222 --out taobao_shoes_20000.csv
 
-# 断点续跑（同样加 --resume）：
-python taobao_20k_crawler.py --category-profile beauty --target-products 20000 --phase all \
-  --search-sleep 15 --detail-sleep 15 --attach-cdp http://127.0.0.1:9222 --out taobao_beauty_20000.csv --resume
+# 断点续跑（务必保留 --no-review 与 --resume，二者缺一不可）：
+python taobao_20k_crawler.py --category-profile shoes --category-name 鞋类 --target-products 20000 --phase all \
+  --no-review --search-sleep 15 --detail-sleep 15 --pages-per-kw 4 --kw-batch-pages 4 --max-pages-per-kw 24 \
+  --attach-cdp http://127.0.0.1:9222 --out taobao_shoes_20000.csv --resume
 ```
-- 淘宝详情页风控很敏感（实测 8s 间隔连续打开约 20 个商品即触发踢登录），故 `--detail-sleep` 硬下限 `12s`、默认 `15s` 加随机抖动和每 15 个长休，绝不调低。
+- **`--no-review` 模式口径（组长鞋类专用）**：
+  - **绝不采集评论**：所有评论字段（`review_id/review_text/review_date/review_time/review_like_count/user_id/user_nick` 等 13 列）严格保持 `NA`，`review_image_urls` 按契约固定为 `"[]"`，**不生成评论副表 CSV**，验收时**不要加 `--require-review`**。
+  - **非评论字段尽量爬全（三核心仍 100% 保底）**：阶段 1 从搜索卡片拿标题、精确价格、商品主图原图、店铺名、卖点、销量文本（基础字段已可立即验收 PASS）；阶段 2 逐个打开详情页离线解析内嵌 JSON，原地补齐 `price`、`original_price`（划线价）、`spu_image_urls`（多主图）、`sku_image_urls`（SKU 颜色图）、`product_attrs`（颜色/尺码/材质等规格 JSON + 卖点标签）、`spu_desc`（标题+副标题卖点+规格+服务保障）、`sku_desc`（真实规格名与可选值，非评论已购文本）、`sku_id`、`shop_id/shop_name/shop_star/ship_from`、`spu_review_count`（商品公开累计评价总数，属商品级统计非评论内容）、`image_flags`（主图/SKU 图数量结构统计）及 `extra_json` 扩展（`sub_category`、`category_id_raw`、`dsr`、SKU 颜色图映射 `sku_color_images`、各规格价格分布 `sku_price_min/max/sku_price_map_sample`、发货时效 `aging_desc` 等）。判假建模可直接用 `extra_json.sku_price_min` 识别“标题写大牌鞋、详情挂低价鞋带配件 SKU”的低价引流造假特征。
+  - 若其它类别需要带真实评论，去掉 `--no-review` 即可恢复默认的评论富化模式。
+- 阶段 1 采用 `--kw-batch-pages 4` 连续顺序翻页（每个关键词一次访问顺序抓 4 页再轮转下一关键词，关键词已按 11 个子类桶交错，兼顾子类均衡与导航效率，避免跨词来回切换反复从第 1 页重翻造成大量无效请求）；每次翻页间隔仍严格 `>= --search-sleep`（15s + 0~4s 抖动 + 每 15 页长休 45~75s）。
+- 淘宝详情页风控很敏感（实测 8s 间隔连续打开约 20 个商品即触发踢登录），故 `--detail-sleep` 硬下限 `12s`、默认 `15s` 加随机抖动和每 15 个长休 60~120s，绝不调低。
 
 ### E. 交付前统一验收（必须通过！）
 

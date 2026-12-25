@@ -368,7 +368,7 @@ def search_row(it, keyword, page_no, crawl_time, category_name=None, sub_categor
         "spu_image_urls": tb.as_json(imgs),
         "shop_name": it.get("shop") or NA,
         "review_image_urls": "[]",
-        "review_like_count": "0",
+        "review_like_count": NA,
         "truth_label": NA,
         "extra_json": tb.as_json({
             "item_discovery_source": "taobao_search_card",
@@ -484,10 +484,41 @@ def build_spu_desc(meta, old_ex=None, res=None):
     return " | ".join(parts)[:1500]
 
 
+REVIEW_COLS_TO_NA = (
+    "review_id", "review_text", "review_date", "review_time", "review_like_count",
+    "review_dislike_count", "review_rating", "appended_text", "merchant_reply",
+    "user_id", "user_nick", "user_level", "reviewer_location",
+)
+
+
+def reset_review_columns(row):
+    """--no-review 模式：14 个评论文本/账号/计数字段严格 NA，review_image_urls 按契约固定 '[]'。"""
+    for c in REVIEW_COLS_TO_NA:
+        row[c] = NA
+    row["review_image_urls"] = "[]"
+
+
+def _norm_review_count(v):
+    """把商品累计评价总数（如 '12345' / '1.2万+'）安全规范为整数字符串，无法确认则返回 None（绝不伪造数字）。"""
+    if v in (None, NA, ""):
+        return None
+    s = str(v).strip().replace(",", "")
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*万\+?$", s)
+    if m:
+        try:
+            return str(int(float(m.group(1)) * 10000))
+        except Exception:
+            return None
+    m2 = re.match(r"^(\d+)\+?$", s)
+    if m2:
+        return m2.group(1)
+    return None
+
+
 def enrich_row_with_detail(row, meta, item_id, rev, extra_meta, used_review_ids, extra_rows_out,
-                           category_name=None, sub_category=None, profile_key=""):
-    """原地更新该商品行的详情字段与第 1 条内嵌评论；第 2 条写入副表 extra_rows_out。
-    rev 传入详情页 hydration res 字典（含 componentsVO）。"""
+                           category_name=None, sub_category=None, profile_key="", no_review=False):
+    """原地更新该商品行的详情字段；no_review=True 时绝不解析/写入任何评论，只补齐全部非评论字段。
+    默认（no_review=False）保留第 1 条内嵌评论写主表、第 2 条写入副表 extra_rows_out 的旧逻辑。"""
     if extra_meta is None:
         extra_meta = {}
     old_ex = {}
@@ -524,8 +555,17 @@ def enrich_row_with_detail(row, meta, item_id, rev, extra_meta, used_review_ids,
 
     spu_img_set = set(spu_imgs + sku_imgs)
     merged_ex = dict(old_ex)
-    revs, rv_meta = parse_ratevo_items_from_rev(rev, spu_img_set)
-    merged_ex.update(rv_meta)
+    if no_review:
+        # 不爬评论模式：完全不调用评论条目解析器，仅读取商品累计评价总数这一商品级公开统计
+        rv = ((rev or {}).get("componentsVO") or {}).get("rateVO") or {}
+        total_cnt = rv.get("totalCount")
+        rv_meta = {"ratevo_total_count": total_cnt}
+        cnt_norm = _norm_review_count(total_cnt)
+        merged_ex["spu_review_count_text"] = str(total_cnt) if total_cnt not in (None, "") else NA
+    else:
+        revs, rv_meta = parse_ratevo_items_from_rev(rev, spu_img_set)
+        merged_ex.update(rv_meta)
+        cnt_norm = None
     extra_meta = merged_ex
 
     row["product_title"] = meta.get("title") if meta.get("title") not in (None, NA, "") else row["product_title"]
@@ -562,6 +602,79 @@ def enrich_row_with_detail(row, meta, item_id, rev, extra_meta, used_review_ids,
     row["shop_name"] = meta.get("shop_name") if meta.get("shop_name") not in (None, NA, "") else row.get("shop_name", NA)
     row["shop_star"] = meta.get("shop_star") if meta.get("shop_star") not in (None, NA, "") else row.get("shop_star", NA)
     row["ship_from"] = meta.get("ship_from") if meta.get("ship_from") not in (None, NA, "") else row.get("ship_from", NA)
+    if no_review:
+        if cnt_norm:
+            row["spu_review_count"] = cnt_norm
+        # SKU 规格描述：真实规格名+可选值（颜色/尺码/鞋码等），绝不使用评论里的“已购”文本
+        props_all = meta.get("props_summary") or {}
+        sku_parts = []
+        for pn, vals in list(props_all.items())[:8]:
+            if isinstance(vals, list) and vals:
+                sku_parts.append(f"{pn}:{'/'.join(str(x) for x in vals[:12])}")
+        sku_txt_meta = meta.get("sku_text")
+        if sku_txt_meta not in (None, NA, "") and str(sku_txt_meta) not in sku_parts:
+            sku_parts.insert(0, str(sku_txt_meta))
+        if sku_parts:
+            row["sku_desc"] = " | ".join(sku_parts)[:500]
+        # 商品描述以完整商品标题开头，叠加副标题/规格/卖点/服务保障
+        title_txt = str(row.get("product_title") or "").strip()
+        sd = build_spu_desc(meta, old_ex=old_ex, res=rev)
+        if title_txt and title_txt not in sd:
+            row["spu_desc"] = (title_txt + " | " + sd)[:1500]
+        else:
+            row["spu_desc"] = sd
+
+        # 全部评论字段严格保持 NA / '[]'
+        reset_review_columns(row)
+
+        # SKU 价格分布与 SKU 颜色图映射（判假关键特征：低价引流配件 SKU、规格与价格断层）
+        spm = {}
+        for k, v in (meta.get("sku_price_map") or {}).items():
+            if str(k) == "0":
+                continue
+            pv = tb.norm_price(v)
+            if pv != NA:
+                spm[str(k)] = pv
+        sku_ids = [k for k in spm.keys() if k.isdigit()]
+        if sku_ids and row.get("sku_id") in (None, NA, ""):
+            row["sku_id"] = sku_ids[0]
+        pvals = sorted(float(v) for v in spm.values())
+        color_imgs = {str(k): v for k, v in (meta.get("val_img") or {}).items()
+                      if not str(k).isdigit() and isinstance(v, str) and v.startswith("http")}
+        pr_raw_norm = tb.norm_price(meta.get("price_raw"))
+        price_differs_raw = bool(pr_raw_norm != NA and tb.norm_price(price) != NA
+                                 and abs(float(pr_raw_norm) - float(price)) > 1e-6)
+        row["image_flags"] = tb.as_json({
+            "spu_image_count": len(spu_imgs),
+            "sku_image_count": len(sku_imgs),
+            "color_sku_image_count": len(set(color_imgs.values())),
+            "has_multiple_spu_images": len(spu_imgs) > 1,
+            "promo_price_differs_from_list": price_differs_raw,
+        })
+        if row.get("product_attrs") in (None, NA, "") or not str(row.get("product_attrs")).startswith("{"):
+            row["product_attrs"] = tb.as_json({})
+        extra_meta.update({
+            "detail_enriched": True,
+            "detail_enrich_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "seller_id": meta.get("seller_id"),
+            "dsr": meta.get("dsr") or None,
+            "price_text_raw": meta.get("price_raw"),
+            "meta_source": meta.get("source"),
+            "no_review_mode": True,
+            "review_enriched": False,
+            "subtitle": meta.get("subtitle") if meta.get("subtitle") not in (None, "") else NA,
+            "aging_desc": meta.get("aging_desc") if meta.get("aging_desc") not in (None, "") else NA,
+            "taobao_desc_url": meta.get("taobao_desc_url") if meta.get("taobao_desc_url") not in (None, "") else NA,
+            "sku_count": len(spm),
+            "sku_price_min": round(pvals[0], 2) if pvals else NA,
+            "sku_price_max": round(pvals[-1], 2) if pvals else NA,
+            "sku_price_map_sample": dict(list(spm.items())[:80]),
+            "sku_color_images": color_imgs,
+        })
+        row["truth_label"] = NA
+        row["extra_json"] = tb.as_json(extra_meta)
+        return
+
     cnt_txt = rv_meta.get("ratevo_total_count")
     cnt_num = re.sub(r"\D", "", str(cnt_txt or ""))
     if cnt_num:
@@ -825,6 +938,74 @@ class ProductSearchEnricher:
                         return None
         return parse_search_cards(page.content())
 
+    def search_pages_chunk(self, keyword, from_page, to_page):
+        """顺序抓取 keyword 的 [from_page, to_page] 连续页，逐页 yield (page_no, items_or_None)。
+        相比逐页跨关键词来回切换（每抓 p4 都要从 p1 重新点 3 次且丢弃中间页），连续抓页大幅减少重复导航，
+        而每一次页面跳转/下一页点击依然 100% 经过 _pace(self.search_sleep)（>=12s 硬下限）与风控检查，安全标准不降。
+        """
+        self._ensure_connected()
+        page = self.work_page
+        qurl = f"https://s.taobao.com/search?q={quote(keyword)}"
+        need_goto = True
+        if from_page > 1:
+            try:
+                u = page.url or ""
+                if "s.taobao.com/search" in u:
+                    qs = parse_qs(urlparse(u).query)
+                    q_val = (qs.get("q") or [""])[0]
+                    cur_txt = page.evaluate("() => (document.querySelector('button.next-current')||{innerText:''}).innerText.trim()")
+                    if q_val == keyword and cur_txt.isdigit() and int(cur_txt) == from_page - 1:
+                        need_goto = False
+            except Exception:
+                need_goto = True
+        cur_loaded = None
+        if need_goto:
+            self._pace(self.search_sleep)
+            page.goto(qurl, wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_timeout(3500)
+            self._check_risk_page(page, f"搜索 {keyword} p1")
+            cur_loaded = 1
+
+        for p in range(from_page, to_page + 1):
+            while cur_loaded < p:
+                target_next = cur_loaded + 1
+                prev_top5 = page.evaluate("""() => Array.from(document.querySelectorAll('a[id^="item_id_"]')).slice(0,5).map(a => a.id).join(',')""")
+                self._pace(self.search_sleep)
+                clicked = page.evaluate("""() => {
+                    const btn = document.querySelector('button.next-next');
+                    if (!btn || btn.disabled) return false;
+                    btn.click();
+                    return true;
+                }""")
+                if not clicked:
+                    yield p, None
+                    return
+                ok = False
+                waited = 0
+                while waited < 12000:
+                    page.wait_for_timeout(500)
+                    waited += 500
+                    st = page.evaluate("""() => {
+                        const cur = document.querySelector('button.next-current');
+                        const ids = Array.from(document.querySelectorAll('a[id^="item_id_"]')).slice(0,5).map(a => a.id).join(',');
+                        return [(cur ? cur.innerText.trim() : ''), ids];
+                    }""")
+                    cur_txt, new_top5 = st[0], st[1]
+                    if cur_txt == str(target_next) and new_top5 and new_top5 != prev_top5:
+                        ok = True
+                        break
+                    self._check_risk_page(page, f"搜索 {keyword} 翻页中")
+                page.wait_for_timeout(2500)
+                self._check_risk_page(page, f"搜索 {keyword} p{target_next}")
+                if not ok:
+                    cur_now = page.evaluate("() => (document.querySelector('button.next-current')||{innerText:''}).innerText.trim()")
+                    if cur_now != str(target_next):
+                        print(f"  [搜索翻页未生效] {keyword} 期望 p{target_next}，当前停留页码 {cur_now}，切换下一关键词", flush=True)
+                        yield target_next, None
+                        return
+                cur_loaded = target_next
+            yield p, parse_search_cards(page.content())
+
     def fetch_detail_meta_and_html(self, item_id):
         """打开商品详情页，返回 (meta, res_dict) 或抛出 RiskBlocked / RuntimeError。"""
         self._ensure_connected()
@@ -927,13 +1108,18 @@ def main():
     ap.add_argument("--state-file", default="", help="断点状态 JSON 路径（默认 <out去掉.csv>_runstate.json）")
     ap.add_argument("--resume", action="store_true", help="从主表 CSV 与状态 JSON 恢复继续采集")
     ap.add_argument("--overwrite", action="store_true", help="显式清空旧主表重采（建议换新 --out 文件名）")
-    ap.add_argument("--category-profile", choices=["", "beauty", "down_jacket", "digital", "home"], default="",
-                    help="单一类别画像（默认空=全品类）：beauty=美妆个护, down_jacket=羽绒服, digital=数码, home=家居。"
+    ap.add_argument("--category-profile", choices=["", "beauty", "down_jacket", "digital", "home", "shoes"], default="",
+                    help="单一类别画像（默认空=全品类）：shoes=鞋类, beauty=美妆个护, down_jacket=羽绒服, digital=数码, home=家居。"
                          "启用后严格按标题过滤非本类商品、固定 category 列、关键词跨子类轮转并自动扩大页窗口")
     ap.add_argument("--category-name", default="",
                     help="写入 category 列的类别标签名（默认取画像的 category_name，如 美妆个护 / 羽绒服 / 数码 / 家居）")
     ap.add_argument("--max-pages-per-kw", type=int, default=24,
                     help="单关键词页窗口自动扩大的硬上限页码（默认 24，每次按 --pages-per-kw 步长扩窗）")
+    ap.add_argument("--kw-batch-pages", type=int, default=4,
+                    help="每次访问一个关键词时连续抓取的页数（默认 4，减少跨词来回切换回跳第1页造成的无效导航；每次翻页间隔仍>=search-sleep）")
+    ap.add_argument("--no-review", action="store_true",
+                    help="不采集任何评论：所有评论字段严格保持 NA（review_image_urls='[]'），不写评论副表；"
+                         "阶段2仍逐个打开详情页补齐商品图/描述/价格/划线价/SKU图/规格属性/店铺/发货地/累计销量统计等非评论字段")
     args = ap.parse_args()
 
     profile_key = args.category_profile
@@ -945,7 +1131,10 @@ def main():
     state_file = args.state_file or (base_noext + "_runstate.json")
 
     main_rows = prepare_main_out(args.out, args.resume, args.overwrite)
-    extra_rows = load_csv_rows(extra_out) if args.resume else []
+    extra_rows = [] if args.no_review else (load_csv_rows(extra_out) if args.resume else [])
+    if args.no_review:
+        for _r in main_rows:
+            reset_review_columns(_r)
 
     # 主表按 spu_id 严格去重（防御性：若恢复旧文件有重复 spu_id 只保留第一行）
     uniq_rows = []
@@ -1008,7 +1197,7 @@ def main():
 
     def flush_all():
         save_csv_atomic(args.out, main_rows)
-        if extra_rows or os.path.exists(extra_out):
+        if not args.no_review and (extra_rows or os.path.exists(extra_out)):
             # 副表按 review_id 去重
             seen_r, uniq_ex = set(), []
             for er in extra_rows:
@@ -1091,73 +1280,72 @@ def main():
                     print(f"[阶段1] 所有关键词页窗口已达硬上限 {max_cap} 页且全部轮转/耗尽，停止搜索。", flush=True)
                     break
 
-                idx, kw, p_target = chosen
+                idx, kw, p_start = chosen
+                p_end = min(page_cap, p_start + max(1, args.kw_batch_pages) - 1)
                 state["kw_idx"] = (idx + 1) % len(keywords)
                 kw_idx = state["kw_idx"]
-                items = None
-                fetch_exc = None
                 try:
-                    items = client.search_page_fetch(kw, p_target)
+                    for p_no, items in client.search_pages_chunk(kw, p_start, p_end):
+                        # 游标逐页推进并立即原子落盘：中断/--resume 绝不重抓已完成页
+                        kw_next_page[kw] = p_no + 1
+                        state["kw_next_page"] = kw_next_page
+                        if items is None or len(items) == 0:
+                            kw_none_streak[kw] = int(kw_none_streak.get(kw, 0)) + 1
+                            if kw_none_streak[kw] >= 3:
+                                exhausted_kws.add(kw)
+                            state["kw_none_streak"] = kw_none_streak
+                            state["kw_exhausted"] = sorted(list(exhausted_kws))
+                            print(f"  [搜索页空/翻页到底] {kw} p{p_no}（连续空 {kw_none_streak[kw]} 次，窗口 {page_cap}，已耗尽词 {len(exhausted_kws)}/{len(keywords)}），推进游标并切换关键词", flush=True)
+                            flush_all()
+                            break
+
+                        kw_none_streak[kw] = 0
+                        state["kw_none_streak"] = kw_none_streak
+                        state["kw_exhausted"] = sorted(list(exhausted_kws))
+                        pages_fetched_total += 1
+                        state["search_pages_done_total"] = pages_fetched_total
+                        added, filt_out, dup_skip = 0, 0, 0
+                        crawl_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        for it in items:
+                            iid = it["spu_id"]
+                            sub_cat = None
+                            if profile:
+                                sub_cat = match_category_profile(it["title"], "", profile_key)
+                                state["total_cards_seen"] = int(state.get("total_cards_seen", 0)) + 1
+                                if not sub_cat:
+                                    filt_out += 1
+                                    state["filtered_out_by_profile"] = int(state.get("filtered_out_by_profile", 0)) + 1
+                                    continue
+                            if iid in row_idx_by_spu:
+                                dup_skip += 1
+                                continue
+                            if iid in state["reserve_ids"]:
+                                continue
+                            r = search_row(it, kw, p_no, crawl_time,
+                                           category_name=category_name, sub_category=sub_cat, profile_key=profile_key)
+                            if len(main_rows) < args.target_products:
+                                row_idx_by_spu[iid] = len(main_rows)
+                                main_rows.append(r)
+                                added += 1
+                            else:
+                                # 达到目标后，本页剩余商品（同样经过类目过滤）全部留作备用补位池
+                                state["reserve_ids"].append(iid)
+
+                        print(f"  [搜索] {kw} p{p_no}: 卡片 {len(items)} 个"
+                              + (f"，非本类过滤 {filt_out}" if profile else "")
+                              + f"，跨词重复 {dup_skip}，主表新增 {added}，累计 {len(main_rows)}/{args.target_products}"
+                              f"（页窗口 {page_cap}，已耗尽词 {len(exhausted_kws)}）", flush=True)
+                        flush_all()
+                        summary_line("阶段1")
+                        if pages_fetched_total % 15 == 0:
+                            client.human_break(45, 75, "每完成 15 页搜索的拟人长休")
+                        if len(main_rows) >= args.target_products:
+                            break
                 except tb.RiskBlocked:
                     raise
                 except Exception as e:
-                    fetch_exc = e
-                    print(f"  [搜索瞬时异常] {kw} p{p_target}: {type(e).__name__} {str(e)[:80]}，游标前移并下轮继续", flush=True)
-
-                # 游标推进（search_page_fetch 每次从 p1 顺序点击到目标页，因此即使本页临时异常也可安全推进到下一页）
-                kw_next_page[kw] = p_target + 1
-                state["kw_next_page"] = kw_next_page
-                if items is None or len(items) == 0:
-                    kw_none_streak[kw] = int(kw_none_streak.get(kw, 0)) + 1
-                    if kw_none_streak[kw] >= 3:
-                        exhausted_kws.add(kw)
-                else:
-                    kw_none_streak[kw] = 0
-                state["kw_none_streak"] = kw_none_streak
-                state["kw_exhausted"] = sorted(list(exhausted_kws))
-
-                if not items:
-                    print(f"  [搜索页空/翻页到底/异常] {kw} p{p_target}（连续空 {kw_none_streak[kw]} 次，窗口 {page_cap}，已耗尽词 {len(exhausted_kws)}/{len(keywords)}），推进游标", flush=True)
+                    print(f"  [搜索瞬时异常] {kw}（批次 p{p_start}~p{p_end}）: {type(e).__name__} {str(e)[:80]}，已保存游标，切换下一关键词继续", flush=True)
                     flush_all()
-                    continue
-
-                pages_fetched_total += 1
-                state["search_pages_done_total"] = pages_fetched_total
-                added, filt_out, dup_skip = 0, 0, 0
-                crawl_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                for it in items:
-                    iid = it["spu_id"]
-                    sub_cat = None
-                    if profile:
-                        sub_cat = match_category_profile(it["title"], "", profile_key)
-                        state["total_cards_seen"] = int(state.get("total_cards_seen", 0)) + 1
-                        if not sub_cat:
-                            filt_out += 1
-                            state["filtered_out_by_profile"] = int(state.get("filtered_out_by_profile", 0)) + 1
-                            continue
-                    if iid in row_idx_by_spu:
-                        dup_skip += 1
-                        continue
-                    if iid in state["reserve_ids"]:
-                        continue
-                    r = search_row(it, kw, p_target, crawl_time,
-                                   category_name=category_name, sub_category=sub_cat, profile_key=profile_key)
-                    if len(main_rows) < args.target_products:
-                        row_idx_by_spu[iid] = len(main_rows)
-                        main_rows.append(r)
-                        added += 1
-                    else:
-                        # 达到目标后，本页剩余商品（同样经过类目过滤）全部留作备用补位池
-                        state["reserve_ids"].append(iid)
-
-                print(f"  [搜索] {kw} p{p_target}: 卡片 {len(items)} 个"
-                      + (f"，非本类过滤 {filt_out}" if profile else "")
-                      + f"，跨词重复 {dup_skip}，主表新增 {added}，累计 {len(main_rows)}/{args.target_products}"
-                      f"（页窗口 {page_cap}，已耗尽词 {len(exhausted_kws)}）", flush=True)
-                flush_all()
-                summary_line("阶段1")
-                if pages_fetched_total % 15 == 0:
-                    client.human_break(45, 75, "每完成 15 页搜索的拟人长休")
 
             if len(main_rows) >= args.target_products:
                 state["phase1_done"] = True
@@ -1168,9 +1356,13 @@ def main():
             summary_line("仅阶段1完成")
             return 0 if state.get("phase1_done") and len(main_rows) >= args.target_products else 3
 
-        # ---------- 阶段 2：滚动打开详情页补三核心细节 + 真实内嵌评论 ----------
+        # ---------- 阶段 2：滚动打开详情页补全非评论字段（--no-review 时绝不写评论）或内嵌评论 ----------
         if args.phase in ("all", "enrich") and (main_rows or args.phase == "enrich"):
-            print(f"[阶段2启动] 对主表 {len(main_rows)} 个商品滚动补详情与内嵌真实评论；导航间隔 >= {client.detail_sleep:.1f}s（另含页面加载等待）", flush=True)
+            if args.no_review:
+                print(f"[阶段2启动-不爬评论模式] 对主表 {len(main_rows)} 个商品逐个打开详情页补齐非评论字段（多主图/SKU图/划线价/规格属性/描述/店铺/发货地/规格价格分布等）；"
+                      f"评论字段全程保持 NA。导航间隔 >= {client.detail_sleep:.1f}s + 0~4s 随机抖动 + 每15个长休60~120s", flush=True)
+            else:
+                print(f"[阶段2启动] 对主表 {len(main_rows)} 个商品滚动补详情与内嵌真实评论；导航间隔 >= {client.detail_sleep:.1f}s（另含页面加载等待）", flush=True)
             consecutive_err = 0
             # 初始化待处理商品队列：主表中尚未成功补过详情的 spu_id
             pending_ids = [str(r["spu_id"]) for r in main_rows if str(r["spu_id"]) not in enriched_set]
@@ -1250,7 +1442,8 @@ def main():
                             if idx_new is None:
                                 continue
                             enrich_row_with_detail(main_rows[idx_new], cmeta, cid, cres, {}, used_review_ids, extra_rows,
-                                                   category_name=category_name, sub_category=sub_now, profile_key=profile_key)
+                                                   category_name=category_name, sub_category=sub_now, profile_key=profile_key,
+                                                   no_review=args.no_review)
                             enriched_set.add(cid)
                             state["total_phase2_enriched"] = int(state.get("total_phase2_enriched", 0)) + 1
                             flush_all()
@@ -1304,7 +1497,8 @@ def main():
                     continue
 
                 enrich_row_with_detail(row, meta, iid, res, {}, used_review_ids, extra_rows,
-                                       category_name=category_name, sub_category=None, profile_key=profile_key)
+                                       category_name=category_name, sub_category=None, profile_key=profile_key,
+                                       no_review=args.no_review)
                 enriched_set.add(iid)
                 state["total_phase2_enriched"] = int(state.get("total_phase2_enriched", 0)) + 1
 
