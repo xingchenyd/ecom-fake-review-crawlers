@@ -45,17 +45,35 @@ CONFIG = {
         "default_out": "taobao_login_state.json",
         "tip": "请在打开的淘宝页面点击「亲，请登录」，用手机淘宝 App 扫码登录（淘宝网页端仅扫码可登）。",
     },
+    "xianyu": {
+        "url": "https://www.goofish.com/",
+        "cookie_names_any": ("unb", "cookie2"),
+        "cookie_names": ("cookie2",),  # 日志提示用
+        "domain_kw": ("goofish.com", "taobao.com"),
+        "default_out": "xianyu_login_state.json",
+        "tip": "请在打开的闲鱼页面点击「登录」，用手机淘宝 App 扫码登录闲鱼（阿里统一登录）。",
+    },
 }
 
 
 def has_required_cookies(cookies, cfg):
     now = time.time()
+    dkw = cfg["domain_kw"]
+    d_list = (dkw,) if isinstance(dkw, str) else tuple(dkw)
+    names_any = cfg.get("cookie_names_any")
+    if names_any:
+        for c in cookies:
+            dom = c.get("domain") or ""
+            if (c.get("name") in names_any and any(k in dom for k in d_list)
+                    and c.get("value") and (c.get("expires", -1) in (-1, None) or c.get("expires", -1) > now)):
+                return True
+        return False
     for name in cfg["cookie_names"]:
         ok = False
         for c in cookies:
             if c.get("name") != name:
                 continue
-            if cfg["domain_kw"] not in (c.get("domain") or ""):
+            if not any(k in (c.get("domain") or "") for k in d_list):
                 continue
             if not c.get("value"):
                 continue
@@ -70,7 +88,7 @@ def has_required_cookies(cookies, cfg):
 
 def main():
     ap = argparse.ArgumentParser(description="扫码登录并导出 storage_state 登录态 JSON")
-    ap.add_argument("--platform", required=True, choices=["vip", "taobao"], help="要登录的平台")
+    ap.add_argument("--platform", required=True, choices=["vip", "taobao", "xianyu"], help="要登录的平台")
     ap.add_argument("--out", default="", help="输出 storage_state JSON 路径（默认按平台命名）")
     ap.add_argument("--profile-dir", default="", help="独立浏览器 profile 目录（默认 .browser_profile/<platform>_login）")
     ap.add_argument("--timeout", type=int, default=600, help="最长等待登录秒数（默认 600 秒 = 10 分钟）")
@@ -149,8 +167,11 @@ def main():
                     size_kb = round(os.path.getsize(out_path) / 1024.0, 1)
                     print(f"[成功] 登录态已保存并校验通过：{out_path}（{size_kb} KB）", flush=True)
                     if args.platform == "vip":
-                        print("下一步（唯品会 300 条自测）：", flush=True)
-                        print(f"  python vip_crawler.py --state {os.path.basename(out_path)} --spu-ids-file vip_spus.txt --limit 300 --out vip_300.csv", flush=True)
+                        print("下一步（唯品会按类别 2 万商品）：", flush=True)
+                        print(f"  python vip_crawler.py --state {os.path.basename(out_path)} --unit product --target-products 20000 --category-profile <down_jacket|digital|home|beauty> --out vip_category_20000.csv", flush=True)
+                    elif args.platform == "xianyu":
+                        print("下一步（闲鱼按类别 2 万商品）：", flush=True)
+                        print(f"  python xianyu_crawler.py --state {os.path.basename(out_path)} --unit product --target-products 20000 --category-profile <down_jacket|digital|home|beauty> --out xianyu_category_20000.csv", flush=True)
                     else:
                         print("提示：淘宝爬虫默认强制使用 --attach-cdp 连接已登录浏览器（独立 --state 模式已被安全禁用）。", flush=True)
                         print("请按 README 用带 --remote-debugging-port=9222 的 Edge 扫码登录后直接 --attach-cdp 采集，无需本 JSON。", flush=True)

@@ -130,7 +130,7 @@ def save_csv_atomic(path, rows):
     os.replace(tmp, path)
 
 
-def merge_files(inputs, out_path, overwrite=False):
+def merge_files(inputs, out_path, overwrite=False, unit="review"):
     out_abs = os.path.abspath(out_path)
     seen_in_abs = set()
     for p in inputs:
@@ -155,7 +155,10 @@ def merge_files(inputs, out_path, overwrite=False):
         total_raw += len(rows)
         for r in rows:
             rid = r["review_id"]
-            key = ("rid", rid) if not is_na(rid) else ("rec", r["record_id"])
+            if unit == "product":
+                key = ("spu", r["spu_id"])
+            else:
+                key = ("rid", rid) if not is_na(rid) else ("rec", r["record_id"])
             if key in seen_keys:
                 dup_removed += 1
                 continue
@@ -183,10 +186,11 @@ def merge_files(inputs, out_path, overwrite=False):
             "merged_rows": len(merged), "extra_json_parse_fallback_rows": bad_extra_json}
 
 
-def verify_rows(rows, platform=None, expect_rows=None, min_rows=None):
+def verify_rows(rows, platform=None, expect_rows=None, min_rows=None,
+                unit="review", min_products=None, require_review=False):
     n = len(rows)
     checks = {}
-    details = {}
+    details = {"unit": unit}
 
     def set_check(name, ok, msg):
         checks[name] = {"ok": bool(ok), "msg": msg}
@@ -208,8 +212,12 @@ def verify_rows(rows, platform=None, expect_rows=None, min_rows=None):
     rids = [r["review_id"] for r in rows]
     rid_na = sum(1 for x in rids if is_na(x))
     rid_uniq = len(set(x for x in rids if not is_na(x)))
-    set_check("review_id_complete_unique", rid_na == 0 and rid_uniq == n,
-              f"review_id 非 NA {n - rid_na}/{n}，唯一数 {rid_uniq}（应与行数 {n} 相等）")
+    if unit == "product" and not require_review:
+        set_check("review_id_unique_if_present", rid_uniq == (n - rid_na),
+                  f"商品粒度模式：review_id 非 NA {n - rid_na}/{n}（有评论行 {n - rid_na}，去重后 {rid_uniq}，要求非 NA 评论互不重复）")
+    else:
+        set_check("review_id_complete_unique", rid_na == 0 and rid_uniq == n,
+                  f"review_id 非 NA {n - rid_na}/{n}，唯一数 {rid_uniq}（应与行数 {n} 相等）")
 
     recs = [r["record_id"] for r in rows]
     rec_na = sum(1 for x in recs if is_na(x))
@@ -269,16 +277,32 @@ def verify_rows(rows, platform=None, expect_rows=None, min_rows=None):
     set_check("product_vs_review_image_zero_overlap", not overlap_rows,
               f"商品主图与买家秀图 URL 重叠行数 = {len(overlap_rows)}（必须为 0），重叠 CSV 行号示例 {overlap_rows[:10]}")
 
-    date_bad = sum(1 for r in rows if not valid_date(r["review_date"]))
+    date_bad = sum(1 for r in rows if not (r["review_date"] == NA and unit == "product") and not valid_date(r["review_date"]))
     time_bad = sum(1 for r in rows if not valid_time(r["review_time"]))
-    set_check("review_date_YYYY_MM_DD", date_bad == 0, f"review_date 合法 YYYY-MM-DD {n - date_bad}/{n}（异常 {date_bad}）")
+    if unit == "product":
+        set_check("review_date_YYYY_MM_DD_or_NA", date_bad == 0,
+                  f"商品粒度模式：review_date 为合法 YYYY-MM-DD 或 NA 共 {n - date_bad}/{n}（异常 {date_bad}；非 NA 日期 {n - sum(1 for r in rows if r['review_date']==NA)} 行）")
+    else:
+        set_check("review_date_YYYY_MM_DD", date_bad == 0, f"review_date 合法 YYYY-MM-DD {n - date_bad}/{n}（异常 {date_bad}）")
     set_check("review_time_HH_MM_SS_or_NA", time_bad == 0, f"review_time 为 HH:MM:SS 或 NA {n - time_bad}/{n}（异常 {time_bad}）")
+
+    if require_review and unit == "product":
+        rtext_bad = sum(1 for r in rows if is_na(r["review_text"]))
+        set_check("review_text_100pct_present", rtext_bad == 0, f"要求全部行带评论正文：非 NA {n - rtext_bad}/{n}")
 
     truth_bad = sum(1 for r in rows if r["truth_label"] != NA)
     set_check("truth_label_all_NA", truth_bad == 0, f"truth_label 全为 NA：{n - truth_bad}/{n}（非 NA {truth_bad}，采集阶段严禁写标签）")
 
     spu_na = sum(1 for r in rows if is_na(r["spu_id"]))
-    set_check("spu_id_present", spu_na == 0, f"spu_id 非 NA {n - spu_na}/{n}")
+    spu_uniq = len({r["spu_id"] for r in rows if not is_na(r["spu_id"])})
+    if unit == "product":
+        set_check("spu_id_complete_and_unique", spu_na == 0 and spu_uniq == n,
+                  f"商品粒度铁律：spu_id 非 NA {n - spu_na}/{n}，唯一商品数 {spu_uniq}（必须等于行数 {n}，严禁同一商品多条评论凑数）")
+        if min_products is not None:
+            set_check("unique_product_count_min", spu_uniq >= min_products,
+                      f"唯一商品数 {spu_uniq}，要求至少 {min_products} 个不同商品")
+    else:
+        set_check("spu_id_present", spu_na == 0, f"spu_id 非 NA {n - spu_na}/{n}")
 
     uid_bad = sum(1 for r in rows if r["user_id"] != NA and not HEX16_RE.match(r["user_id"]))
     uid_non_na = sum(1 for r in rows if r["user_id"] != NA)
@@ -312,6 +336,7 @@ def verify_rows(rows, platform=None, expect_rows=None, min_rows=None):
     passed = all(v["ok"] for v in checks.values())
     summary = {
         "passed": passed,
+        "unit": unit,
         "rows": n,
         "platform_filter": platform,
         "unique_spu_id": len({r["spu_id"] for r in rows if not is_na(r["spu_id"])}),
@@ -356,12 +381,16 @@ def print_report(rep, path_label):
 def main():
     ap = argparse.ArgumentParser(description="统一 38 列数据验收与多批次合并去重工具（仅标准库）")
     ap.add_argument("--csv", default="", help="要验收的单个 CSV 路径")
-    ap.add_argument("--merge", nargs="+", default=None, help="要合并的多个 CSV 路径（按 review_id 去重后自动验收）")
+    ap.add_argument("--merge", nargs="+", default=None, help="要合并的多个 CSV 路径（默认按 review_id 去重；--unit product 时按 spu_id 去重并自动验收）")
     ap.add_argument("--out", default="", help="--merge 模式的合并输出 CSV 路径")
     ap.add_argument("--overwrite", action="store_true", help="--merge 模式允许覆盖已存在的 --out")
-    ap.add_argument("--platform", default="", choices=["", "dangdang", "vip", "taobao"], help="限定平台标识（dangdang / vip / taobao）")
-    ap.add_argument("--expect-rows", type=int, default=None, help="要求精确行数（如测试 300 条验收）")
-    ap.add_argument("--min-rows", type=int, default=None, help="要求最少行数（如大批量至少 20000 条）")
+    ap.add_argument("--platform", default="", help="限定平台标识（dangdang / vip / taobao / xianyu 等，与 CSV 中 platform 列一致）")
+    ap.add_argument("--unit", choices=["review", "product"], default="review",
+                    help="review=按评论条数验收（默认，旧口径）；product=按唯一商品验收（spu_id 必须全表唯一）")
+    ap.add_argument("--expect-rows", type=int, default=None, help="要求精确行数")
+    ap.add_argument("--min-rows", type=int, default=None, help="要求最少行数（商品粒度下等价于最少商品数）")
+    ap.add_argument("--min-products", type=int, default=None, help="商品粒度模式下要求唯一 spu_id 最少数量（如 --unit product --min-products 20000）")
+    ap.add_argument("--require-review", action="store_true", help="商品粒度模式下额外强制要求每行 review_id 非 NA 且 review_text 非 NA")
     ap.add_argument("--report", default="", help="验收 JSON 报告保存路径（默认 <csv文件名>_verify_report.json）")
     args = ap.parse_args()
 
@@ -370,7 +399,7 @@ def main():
         if not args.out:
             print("[错误] 使用 --merge 时必须同时指定 --out 合并输出路径。", flush=True)
             return 2
-        merge_info = merge_files(args.merge, args.out, args.overwrite)
+        merge_info = merge_files(args.merge, args.out, args.overwrite, unit=args.unit)
         target_csv = args.out
     elif args.csv:
         target_csv = args.csv
@@ -379,7 +408,8 @@ def main():
         return 2
 
     rows = read_csv_rows(target_csv)
-    rep = verify_rows(rows, platform=args.platform or None, expect_rows=args.expect_rows, min_rows=args.min_rows)
+    rep = verify_rows(rows, platform=args.platform or None, expect_rows=args.expect_rows, min_rows=args.min_rows,
+                      unit=args.unit, min_products=args.min_products, require_review=args.require_review)
     if merge_info is not None:
         rep["merge_info"] = merge_info
     report_path = args.report or (os.path.splitext(target_csv)[0] + "_verify_report.json")

@@ -277,7 +277,10 @@ def parse_summary(item):
 
 
 def parse_detail(item_id, resp, keyword, crawl_time):
-    """把详情响应整理成 38 列基础行，抽不出三核心字段时返回 None。"""
+    """把详情响应整理成 38 列基础行，抽不出三核心字段（标题/价格/商品图）时返回 None。
+    修复：product_attrs 输出合法 JSON 对象（不再是分号串）；spu_desc 缺独立描述时回退标题保证商品描述非 NA；
+    extra_json 显式记录 seller_city（卖家城市）、publish_city（发布地），不再只把卖家城市混进 ship_from 兜底。
+    """
     data = resp.get("data") or {}
     it = data.get("itemDO") or {}
     seller = data.get("sellerDO") or {}
@@ -291,16 +294,18 @@ def parse_detail(item_id, resp, keyword, crawl_time):
         for p in (it.get("imageInfos") or [])
         if isinstance(p, dict) and p.get("url")
     ]
-    images = [u for u in images if u != NA]
+    images = list(dict.fromkeys(u for u in images if u != NA))
     if not (title and price and images):
         return None
 
-    desc = str(it.get("desc") or "")
+    desc = str(it.get("desc") or "").strip()
     if not desc and isinstance(it.get("richTextDesc"), str) and it["richTextDesc"].strip().startswith("{"):
         try:
-            desc = rich_text_plain(json.loads(it["richTextDesc"]))
+            desc = rich_text_plain(json.loads(it["richTextDesc"])).strip()
         except ValueError:
             desc = ""
+    if not desc:
+        desc = title
 
     category = NA
     for label in (it.get("itemLabelExtList") or []):
@@ -308,16 +313,19 @@ def parse_detail(item_id, resp, keyword, crawl_time):
             category = str(label["text"])
             break
 
-    attrs = ";".join(
-        "%s:%s" % (c.get("propertyName"), c.get("valueName"))
-        for c in (it.get("cpvLabels") or [])
-        if isinstance(c, dict) and c.get("propertyName") and c.get("valueName")
-    )
+    attrs_dict = {}
+    for c in (it.get("cpvLabels") or []):
+        if isinstance(c, dict) and c.get("propertyName") and c.get("valueName"):
+            attrs_dict[str(c["propertyName"])] = str(c["valueName"])
     credit = ((seller.get("idleFishCreditTag") or {}).get("trackParams") or {}).get("sellerLevel")
-    ship_from = str(it.get("area") or seller.get("publishCity") or seller.get("city") or NA)
+    publish_city = str(it.get("area") or NA)
+    seller_city = str(seller.get("city") or seller.get("publishCity") or NA)
+    ship_from = publish_city if publish_city != NA else seller_city
     gmt = it.get("gmtCreate")
     publish = (datetime.fromtimestamp(int(gmt) / 1000).strftime("%Y-%m-%d %H:%M:%S")
-               if str(gmt).isdigit() else NA)
+               if str(gmt).isdigit() and int(gmt) > 10**11 else (
+                   datetime.fromtimestamp(int(gmt)).strftime("%Y-%m-%d %H:%M:%S")
+                   if str(gmt).isdigit() and int(gmt) > 10**9 else NA))
 
     row = {k: NA for k in FIELDS}
     row.update({
@@ -331,9 +339,9 @@ def parse_detail(item_id, resp, keyword, crawl_time):
         "product_title": title,
         "price": price,
         "original_price": norm_price(it.get("originalPrice")),
-        "product_attrs": attrs if attrs else NA,
+        "product_attrs": as_json(attrs_dict) if attrs_dict else NA,
         "sku_desc": NA,
-        "spu_desc": desc if desc else NA,
+        "spu_desc": desc,
         "sku_image_urls": as_json(images[:1]),
         "spu_image_urls": as_json(images),
         "sku_review_count": NA,
@@ -342,10 +350,13 @@ def parse_detail(item_id, resp, keyword, crawl_time):
         "shop_name": str(seller.get("nick") or NA),
         "ship_from": ship_from,
         "shop_star": str(credit) if credit not in (None, "") else NA,
+        "review_like_count": "0",
+        "review_image_urls": "[]",
         "image_flags": NA,
         "truth_label": NA,
         "extra_json": as_json({
             "keyword": keyword,
+            "source_keyword": keyword,
             "publish_time": publish,
             "want_cnt": it.get("wantCnt"),
             "browse_cnt": it.get("browseCnt"),
@@ -353,16 +364,38 @@ def parse_detail(item_id, resp, keyword, crawl_time):
             "transport_fee": it.get("transportFee"),
             "item_status": it.get("itemStatusStr"),
             "category_id": it.get("categoryId"),
+            "platform_leaf_category": category,
             "seller_id": seller.get("sellerId"),
-            "review_source": "seller_trade_rate",
-            "review_item_id": 0,
+            "seller_city": seller_city,
+            "publish_city": publish_city,
+            "image_type": "seller_listing_photo",
         }),
     })
     return row, str(seller.get("sellerId") or "")
 
 
+def norm_rate_date_time(v):
+    """把毫秒/秒级时间戳或日期字符串规范化为 (YYYY-MM-DD 或 NA, HH:MM:SS 或 NA)，杜绝毫秒串写进日期/时间列。"""
+    s = str(v or "").strip()
+    if not s:
+        return NA, NA
+    if s.isdigit():
+        ts = int(s)
+        if ts > 10**11:
+            ts = ts / 1000.0
+        if ts > 10**9:
+            dt = datetime.fromtimestamp(ts)
+            return dt.strftime("%Y-%m-%d"), dt.strftime("%H:%M:%S")
+    m = re.search(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{1,2}):(\d{1,2}))?", s)
+    if m:
+        d = "%04d-%02d-%02d" % (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        t = ("%02d:%02d:%02d" % (int(m.group(4)), int(m.group(5)), int(m.group(6)))) if m.group(4) else NA
+        return d, t
+    return NA, NA
+
+
 def parse_rates(resp):
-    """解析卖家交易评价列表，返回逐条评论字典。"""
+    """解析卖家交易评价列表，返回逐条评论字典（review_date/review_time 严格 YYYY-MM-DD / HH:MM:SS）。"""
     data = resp.get("data") or {}
     out = []
     for card in (data.get("cardList") or []):
@@ -371,15 +404,17 @@ def parse_rates(resp):
         if rate_id is None:
             continue
         feedback = str(c.get("feedback") or "").strip()
-        gmt = str(c.get("gmtCreate") or "").strip()
+        d_str, t_str = norm_rate_date_time(c.get("gmtCreate"))
         pics = [norm_img(u) for u in (c.get("pictCdnUrlList") or [])]
-        pics = [u for u in pics if u != NA]
+        pics = list(dict.fromkeys(u for u in pics if u != NA))
+        pc = str(c.get("praiseCount") if c.get("praiseCount") is not None else "")
+        pc_digits = re.sub(r"\D", "", pc)
         out.append({
             "review_id": str(rate_id),
             "review_text": feedback if feedback else NA,
-            "review_date": gmt[:10] if len(gmt) >= 10 else NA,
-            "review_time": gmt if gmt else NA,
-            "review_like_count": str(c.get("praiseCount")) if c.get("praiseCount") is not None else NA,
+            "review_date": d_str,
+            "review_time": t_str,
+            "review_like_count": pc_digits if pc_digits else "0",
             "review_dislike_count": NA,
             "review_rating": RATE_TO_STAR.get(str(c.get("rate")), NA),
             "review_image_urls": as_json(pics) if pics else "[]",
@@ -426,12 +461,19 @@ def collect(client, keywords, pages, limit, resume_ids, out_path):
             if "NoneOfResult" in str(res) or not ((res.get("data") or {}).get("resultList") or []):
                 break
 
+    existing_rows = []
+    if resume_ids and os.path.exists(out_path):
+        try:
+            existing_rows = _read_csv_full(out_path)
+        except SystemExit:
+            existing_rows = []
+    seen_rec_existing = {r.get("record_id") for r in existing_rows}
     rows = []
     rate_cache = {}
     skipped_core = 0
     crawl_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     for idx, s in enumerate(summaries, 1):
-        if len(rows) >= limit:
+        if len(existing_rows) + len(rows) >= limit:
             break
         if s["item_id"] in resume_ids:
             continue
@@ -455,20 +497,325 @@ def collect(client, keywords, pages, limit, resume_ids, out_path):
                     row = dict(base)
                     row.update(rv)
                     row["record_id"] = "xy_r_%s_%s" % (s["item_id"], rv["review_id"])
-                    rows.append(row)
+                    if row["record_id"] not in seen_rec_existing:
+                        rows.append(row)
             else:
                 rows.append(base)
             if idx % 20 == 0:
                 print("已处理 %d 个商品，输出 %d 行" % (idx, len(rows)), flush=True)
         except RiskBlocked:
-            _write_csv(out_path, rows)
+            _write_csv_atomic(out_path, existing_rows + rows)
             print("风控中止，已保存 %d 行到 %s" % (len(rows), out_path), file=sys.stderr)
             raise
         except (RuntimeError, ValueError) as exc:
             print("跳过商品 %s: %s" % (s["item_id"], str(exc)[:120]), file=sys.stderr)
             continue
-    _write_csv(out_path, rows)
-    return len(rows), skipped_core, len(rate_cache)
+    merged_rows = existing_rows + [r for r in rows if r.get("record_id") not in seen_rec_existing]
+    _write_csv_atomic(out_path, merged_rows)
+    return len(merged_rows), skipped_core, len(rate_cache)
+
+
+def _write_csv_atomic(path, rows):
+    """原子写出 38 列 CSV（tmp + os.replace，防中断损坏文件）。"""
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=FIELDS)
+        writer.writeheader()
+        for r in rows:
+            writer.writerow({k: (r.get(k) if r.get(k) is not None else NA) for k in FIELDS})
+    os.replace(tmp, path)
+
+
+def _read_csv_full(path):
+    if not path or not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        rdr = csv.DictReader(f)
+        if rdr.fieldnames != FIELDS:
+            raise SystemExit("已有 CSV 表头与统一 38 列不一致，不能续跑（请更换 --out 文件名）")
+        return [{k: (r.get(k) if r.get(k) is not None else NA) for k in FIELDS} for r in rdr]
+
+
+def _save_json_atomic(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def run_product_unit(args):
+    """闲鱼商品粒度模式（--unit product）：主表每行一个唯一 spu_id，行数 == 唯一 spu_id 数。
+
+    口径与修复要点：
+    - 严格 1 商品 = 1 行：绝不为了凑行数把同一卖家的多条评价复制到同一商品多行（旧 review 模式的凑行问题在此根除）。
+    - 评论来源说明：闲鱼无商品级评论区，评价挂在卖家名下（seller_trade_rate，cardData.itemId=0）。
+      商品行附带该卖家评价列表中【全局未使用过】的 1 条真实评价（review_id 不重复）；若该卖家的评价已被其它商品用完，
+      评论字段如实为 NA（review_image_urls="[]"），并在 extra_json.review_attached=False 标明。商品模式验收允许 review_date 为 NA。
+    - 支持 --category-profile 锁定单一类别（羽绒服/数码/家居/美妆个护）：关键词只取画像词库，标题严格过滤非本类商品。
+    - 真正的断点续跑（修复旧版 --resume 用 rows=[] 重写文件丢光旧数据的 bug）：
+      * --resume 恢复旧 CSV 全部唯一 spu_id 行与已用 review_id；
+      * 侧车 <out>_runstate.json 持久化 processed_ids（已检查过但失败/过滤的商品也不再重复请求）与各关键词翻页游标；
+      * 每 10 个新增商品与每次搜索页结束原子落盘 CSV + 状态 JSON。
+    - 卖家城市补齐到 extra_json.seller_city；product_attrs 为合法 JSON 对象；商品图与评价图严格 0 重叠；truth_label 恒 NA。
+    """
+    from category_utils import DEFAULT_PRODUCT_KEYWORDS, CATEGORY_PROFILES, match_category_profile, apply_profile_category
+
+    target = int(args.target_products or args.limit)
+    if os.path.exists(args.out) and os.path.getsize(args.out) > 0:
+        if not args.resume and not args.overwrite:
+            print(f"[拒绝覆盖] {args.out} 已存在且非空：续跑请加 --resume，重来请换文件名或显式加 --overwrite", flush=True)
+            raise SystemExit(4)
+
+    rows = _read_csv_full(args.out) if args.resume else []
+    uniq_rows, seen_spu, used_rids = [], set(), set()
+    for r in rows:
+        s = str(r.get("spu_id") or "")
+        if not s or s == NA or s in seen_spu:
+            continue
+        rid = r.get("review_id")
+        if rid not in (None, "", NA) and rid in used_rids:
+            # 极端情况下旧表有重复 review_id：保留商品行但清掉重复评论，确保 review_id 唯一
+            r["review_id"], r["review_text"], r["review_date"], r["review_time"] = NA, NA, NA, NA
+            r["review_image_urls"], r["review_like_count"] = "[]", "0"
+            rid = NA
+        seen_spu.add(s)
+        if rid not in (None, "", NA):
+            used_rids.add(rid)
+        uniq_rows.append(r)
+    rows = uniq_rows[:target]
+
+    base_noext = os.path.splitext(args.out)[0]
+    state_path = base_noext + "_runstate.json"
+    state = {"kw_next_page": {}, "kw_none_streak": {}, "kw_exhausted": [], "kw_idx": 0, "page_cap": 5, "processed_ids": []}
+    if args.resume and os.path.exists(state_path):
+        try:
+            saved = json.load(open(state_path, encoding="utf-8"))
+            if isinstance(saved, dict):
+                state.update(saved)
+        except Exception as e:
+            print(f"[警告] 状态文件读取异常，按 CSV 重建：{e}", flush=True)
+
+    profile_key = getattr(args, "category_profile", "") or ""
+    category_name = (getattr(args, "category_name", "") or "").strip()
+    profile = CATEGORY_PROFILES.get(profile_key) if profile_key else None
+    max_pages_kw = max(1, int(getattr(args, "max_pages_per_kw", 24) or 24))
+    max_cap = max(int(state.get("page_cap", 5)), max_pages_kw)
+
+    kw_list = [k.strip() for k in (args.keywords or "").split(",") if k.strip()]
+    for k in (profile["keywords"] if profile else DEFAULT_PRODUCT_KEYWORDS):
+        if k not in kw_list:
+            kw_list.append(k)
+    if not kw_list:
+        raise SystemExit("关键词列表为空")
+    kset = set(kw_list)
+
+    kw_next_page = {k: int(v) for k, v in (state.get("kw_next_page") or {}).items() if k in kset}
+    kw_none_streak = {k: int(v) for k, v in (state.get("kw_none_streak") or {}).items() if k in kset}
+    exhausted_kws = set(k for k in (state.get("kw_exhausted") or []) if k in kset)
+    processed_ids = set(str(x) for x in (state.get("processed_ids") or []))
+    page_cap = min(max_cap, max(5, int(state.get("page_cap", 5))))
+    kw_idx = int(state.get("kw_idx", 0)) % len(kw_list)
+
+    cookie_header = load_cookie(args.state, args.cookie)
+    sleep = max(float(args.sleep), SAFE_MIN_SLEEP)
+    t0 = time.time()
+    rate_cache = {}
+    skipped_core, skipped_cat, net_err_streak, searched_pages = 0, 0, 0, 0
+    stopped_reason = "candidate_pool_exhausted_or_page_cap"
+
+    def flush_state():
+        _write_csv_atomic(args.out, rows)
+        st = dict(state)
+        st.update({
+            "kw_next_page": kw_next_page, "kw_none_streak": kw_none_streak,
+            "kw_exhausted": sorted(list(exhausted_kws)), "kw_idx": kw_idx, "page_cap": page_cap,
+            "processed_ids": sorted(list(processed_ids)),
+            "main_rows_now": len(rows), "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        })
+        _save_json_atomic(state_path, st)
+
+    print(f"[闲鱼商品模式启动] 类别={'单一类别【' + (category_name or (profile['category_name'] if profile else '')) + '】' if profile else '全品类'}；"
+          f"目标唯一商品 {target} 个（已恢复 {len(rows)}）；关键词 {len(kw_list)} 个，页窗口 {page_cap}（上限 {max_cap}），"
+          f"mtop 接口基础间隔 >= {sleep}s（含评论接口）。注意：闲鱼评价挂在卖家维度，附带时严格保证 review_id 不重复。", flush=True)
+
+    client = None
+    try:
+        client = XianyuClient(cookie_header, sleep=sleep)
+        while len(rows) < target and kw_list:
+            chosen = None
+            for off in range(len(kw_list)):
+                idx = (kw_idx + off) % len(kw_list)
+                k = kw_list[idx]
+                if k in exhausted_kws:
+                    continue
+                np_ = int(kw_next_page.get(k, 1))
+                if np_ <= page_cap:
+                    chosen = (idx, k, np_)
+                    break
+            if chosen is None:
+                if page_cap < max_cap:
+                    old_c = page_cap
+                    page_cap = min(max_cap, page_cap + 5)
+                    print(f"[页窗口扩大] 全部关键词前 {old_c} 页轮转完仍未达标，页窗口扩大到 {page_cap}", flush=True)
+                    flush_state()
+                    continue
+                break
+
+            idx, kw, p_no = chosen
+            payload = {
+                "pageNumber": p_no, "keyword": kw, "fromFilter": False, "rowsPerPage": 30,
+                "sortValue": "", "sortField": "", "customDistance": "", "gps": "",
+                "propValueStr": {"searchFilter": ""}, "customGps": "",
+                "searchReqFromPage": "pcSearch", "extraFilterValue": "{}", "userPositionJson": "{}",
+            }
+            try:
+                res = client.call(SEARCH_API, payload, "a21ybx.search.0.0")
+                net_err_streak = 0
+            except RiskBlocked:
+                raise
+            except Exception as e:
+                net_err_streak += 1
+                kw_idx = (idx + 1) % len(kw_list)
+                print(f"  [搜索网络异常] {kw} p{p_no}: {str(e)[:80]}（连续 {net_err_streak}，稍后重试该页）", flush=True)
+                if net_err_streak >= 15:
+                    raise RiskBlocked(f"连续 {net_err_streak} 次网络请求异常，疑似网络中断或隐形风控，停机保护账号")
+                flush_state()
+                continue
+
+            searched_pages += 1
+            kw_next_page[kw] = p_no + 1
+            kw_idx = (idx + 1) % len(kw_list)
+            rlist = ((res.get("data") or {}).get("resultList") or [])
+            if not rlist or "NoneOfResult" in str(res):
+                kw_none_streak[kw] = int(kw_none_streak.get(kw, 0)) + 1
+                if kw_none_streak[kw] >= 3:
+                    exhausted_kws.add(kw)
+            else:
+                kw_none_streak[kw] = 0
+
+            new_this_page = 0
+            for entry in rlist:
+                if len(rows) >= target:
+                    break
+                sinfo = parse_summary(entry)
+                if not sinfo:
+                    continue
+                iid = sinfo["item_id"]
+                if iid in seen_spu or iid in processed_ids:
+                    continue
+                processed_ids.add(iid)  # 记录已检查（无论成败，避免 --resume 重抓失败候选）
+
+                try:
+                    detail = client.call(DETAIL_API, {"itemId": iid, "needFlash": False}, "a21ybx.item.detail.0.0")
+                    parsed = parse_detail(iid, detail, kw, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+                except RiskBlocked:
+                    raise
+                except Exception as e:
+                    print(f"  [详情网络异常跳过] item={iid}: {str(e)[:60]}", flush=True)
+                    continue
+                if not parsed:
+                    skipped_core += 1
+                    continue
+                base, seller_id = parsed
+
+                if profile_key and not match_category_profile(base.get("product_title") or "", base.get("spu_desc") or "", profile_key):
+                    skipped_cat += 1
+                    continue
+
+                # 附带卖家维度真实评价：必须 review_id 全局未用过（不能两个商品带同一条评价）
+                rv_chosen = None
+                if seller_id:
+                    if seller_id not in rate_cache:
+                        try:
+                            rr = client.call(RATE_API, {"ratedUid": seller_id, "pageNumber": 1, "rowsPerPage": 20},
+                                             "a21ybx.item.detail.0.0")
+                            rate_cache[seller_id] = parse_rates(rr)
+                        except RiskBlocked:
+                            raise
+                        except Exception:
+                            rate_cache[seller_id] = []
+                    for cand_rv in rate_cache[seller_id]:
+                        if cand_rv["review_id"] not in used_rids:
+                            rv_chosen = cand_rv
+                            break
+
+                ex_base = json.loads(base["extra_json"])
+                if rv_chosen is not None:
+                    base.update(rv_chosen)
+                    used_rids.add(rv_chosen["review_id"])
+                    ex_base["review_attached"] = True
+                    ex_base["review_source"] = "seller_trade_rate"
+                    ex_base["review_item_id"] = 0
+                else:
+                    base["review_id"], base["review_text"], base["review_date"], base["review_time"] = NA, NA, NA, NA
+                    base["review_image_urls"], base["review_like_count"] = "[]", "0"
+                    ex_base["review_attached"] = False
+                    ex_base["review_source"] = "seller_trade_rate"
+                    ex_base["review_note"] = "该卖家无未使用的交易评价；商品三核心完整，评论字段如实为 NA"
+
+                base["record_id"] = f"xy_prod_{iid}"
+                base["spu_id"] = str(iid)
+                base["truth_label"] = NA
+                base["extra_json"] = as_json(ex_base)
+                if not apply_profile_category(base, profile_key=profile_key, category_name=category_name, kw=kw):
+                    skipped_cat += 1
+                    continue
+                try:
+                    ex2 = json.loads(base["extra_json"])
+                    ex2["unit_mode"] = "product"
+                    ex2["review_attached"] = ex_base.get("review_attached")
+                    if rv_chosen is not None:
+                        ex2["review_source"] = "seller_trade_rate"
+                        ex2["review_item_id"] = 0
+                    base["extra_json"] = as_json(ex2)
+                except Exception:
+                    pass
+
+                # 防御性三核心复查
+                try:
+                    if float(str(base["price"])) <= 0 or len(base["product_title"]) < 2 or not json.loads(base["spu_image_urls"]):
+                        skipped_core += 1
+                        continue
+                except Exception:
+                    skipped_core += 1
+                    continue
+
+                rows.append(base)
+                seen_spu.add(iid)
+                new_this_page += 1
+                if len(rows) % 10 == 0 or len(rows) >= target:
+                    flush_state()
+                    rev_n = sum(1 for x in rows if x.get("review_id") not in (None, "", NA))
+                    el = time.time() - t0
+                    print(f"  [闲鱼商品进度] 唯一商品 {len(rows)}/{target}（带卖家评价 {rev_n} 行）| 本类过滤 {skipped_cat} | "
+                          f"三核心丢弃 {skipped_core} | 运行 {el/3600:.2f}h", flush=True)
+
+            print(f"  [搜索] {kw} p{p_no}: 结果 {len(rlist)} 条，本页新增有效商品 {new_this_page}，累计 {len(rows)}/{target}（页窗口 {page_cap}，已耗尽词 {len(exhausted_kws)}）", flush=True)
+            flush_state()
+            if searched_pages % 15 == 0:
+                br = random.uniform(20.0, 40.0)
+                print(f"  [拟人休息] 已搜索 {searched_pages} 页，休息 {br:.0f} 秒降低机械访问特征", flush=True)
+                time.sleep(br)
+
+        if len(rows) >= target:
+            stopped_reason = "target_reached"
+    except RiskBlocked as e:
+        stopped_reason = f"risk_control_stopped: {e}"
+        print(f"[风控停止] {e} 已原子保存 {len(rows)} 个唯一商品与断点状态到 {args.out}。人工处理验证后执行相同命令加 --resume 续跑。", flush=True)
+    finally:
+        flush_state()
+
+    rev_n = sum(1 for r in rows if r.get("review_id") not in (None, "", NA))
+    print(f"[闲鱼商品模式结束] 唯一商品 {len(rows)}/{target}（附带卖家评价 {rev_n} 行）-> {args.out}；原因={stopped_reason}", flush=True)
+    if len(rows) < target and not stopped_reason.startswith("risk_control"):
+        print(f"[重要提示] 当前闲鱼可搜到的【{category_name or '目标类别'}】三核心有效候选已达页数/供给上限（实际 {len(rows)} 个），"
+              f"绝不拿非本类商品或重复商品凑数。请调大 --max-pages-per-kw 加 --resume 续采，或向组长如实汇报供给量。", flush=True)
+    print(f"交付验收命令：python verify_output.py --csv {args.out} --unit product --platform xianyu --min-products {min(len(rows), target)}", flush=True)
+    if stopped_reason.startswith("risk_control"):
+        return 2
+    return 0 if len(rows) >= target else 3
 
 
 def _write_csv(path, rows):
@@ -491,17 +838,25 @@ def main():
     ap = argparse.ArgumentParser(description="闲鱼真实商品与卖家评价采集器（38列统一字段）")
     ap.add_argument("--state", default="", help="Playwright storage_state.json（含 goofish.com 登录 Cookie）")
     ap.add_argument("--cookie", default="", help="已登录 www.goofish.com 的完整 Cookie 字符串")
-    ap.add_argument("--keywords", default="手机,笔记本电脑,相机,耳机,平板电脑", help="搜索关键词，逗号分隔")
+    ap.add_argument("--keywords", default="", help="搜索关键词，逗号分隔（不传时：商品模式用 --category-profile 画像词库或全品类词库；review 模式用默认数码词）")
     ap.add_argument("--pages", type=int, default=1, help="每个关键词搜索页数（每页 30 条）")
     ap.add_argument("--limit", type=int, default=300, help="输出行数上限")
     ap.add_argument("--sleep", type=float, default=SAFE_MIN_SLEEP,
                     help="任意两次 mtop 调用最小间隔秒数（硬下限 %.1fs，只能调高）" % SAFE_MIN_SLEEP)
     ap.add_argument("--out", default="xianyu_300.csv", help="输出 CSV 路径")
-    ap.add_argument("--resume", action="store_true", help="跳过 --out 中已采过的商品编号")
+    ap.add_argument("--resume", action="store_true", help="断点续跑：保留已有行并跳过已处理商品编号（--unit product 下完整恢复旧行与游标）")
+    ap.add_argument("--overwrite", action="store_true", help="显式允许覆盖 --out 已有非空文件（默认拒绝覆盖并返回退出码 4）")
+    ap.add_argument("--unit", choices=["review", "product"], default="review", help="review=按评论条数（旧口径）；product=按唯一商品计数（每行一个不同 spu_id，推荐 2 万采集使用）")
+    ap.add_argument("--target-products", type=int, default=None, help="商品粒度模式下的目标唯一商品数（不给则取 --limit）")
+    from category_utils import add_category_unit_args
+    add_category_unit_args(ap)
     args = ap.parse_args()
 
+    if args.unit == "product":
+        return run_product_unit(args)
+
     cookie_header = load_cookie(args.state, args.cookie)
-    keywords = [k.strip() for k in args.keywords.split(",") if k.strip()]
+    keywords = [k.strip() for k in (args.keywords or "手机,笔记本电脑,相机,耳机,平板电脑").split(",") if k.strip()]
     if not keywords:
         raise SystemExit("请提供至少一个搜索关键词")
     resume_ids = load_resume_ids(args.out) if args.resume else set()

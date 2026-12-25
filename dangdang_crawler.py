@@ -928,6 +928,266 @@ def prepare_output_file(path, resume=False, overwrite=False):
     return out
 
 
+# ---- 商品粒度模式（--unit product）公共工具导入（支持未下载 category_utils.py 时单文件兜底）----
+try:
+    from category_utils import DEFAULT_PRODUCT_KEYWORDS, apply_l1_category
+except Exception:
+    DEFAULT_PRODUCT_KEYWORDS = [
+        "连衣裙", "外套", "卫衣", "运动鞋", "保温杯", "水杯", "咖啡", "茶叶", "坚果", "牛奶", "面膜", "洗面奶", "洗发水",
+        "口红", "粉底液", "抽纸", "洗衣液", "垃圾袋", "收纳箱", "床单", "枕头", "被子", "电饭煲", "空气炸锅", "吹风机",
+        "电水壶", "吸尘器", "手机壳", "充电宝", "数据线", "蓝牙耳机", "键盘", "鼠标", "纸尿裤", "奶瓶", "积木", "毛绒玩具",
+        "瑜伽垫", "哑铃", "跳绳", "帐篷", "鱼竿", "猫粮", "狗粮", "猫砂", "中性笔", "笔记本", "螺丝刀", "插座", "项链", "戒指",
+    ]
+    def apply_l1_category(row, kw="", full_path="", leaf_name=""):
+        import json as _j
+        NA_ = "NA"
+        ex = {}
+        try:
+            ex = _j.loads(row.get("extra_json") or "{}")
+        except Exception:
+            ex = {}
+        old = row.get("category")
+        if old and old != NA_ and str(old) not in ex.get("category_id_raw", str(old)):
+            ex.setdefault("category_id_raw", str(old))
+        txt = f"{kw} {row.get('product_title', '')} {row.get('spu_desc', '')} {full_path}"
+        rules = [
+            ("食品饮料", ["咖啡", "茶", "零食", "坚果", "奶", "米", "面", "酒", "饮料", "巧克力", "饼干"]),
+            ("服装鞋包", ["裙", "裤", "T恤", "衫", "衣", "外套", "鞋", "靴", "包", "箱", "内衣", "袜"]),
+            ("美妆个护", ["口红", "面膜", "洁面", "洗面", "护肤", "霜", "乳", "洗发", "护发", "沐浴", "牙膏", "香水", "防晒", "眼影"]),
+            ("母婴玩具", ["婴儿", "宝宝", "纸尿裤", "奶瓶", "积木", "玩具", "乐高", "拼图"]),
+            ("家用电器", ["电饭煲", "炸锅", "微波炉", "冰箱", "洗衣机", "空调", "电视", "风扇", "吹风机", "电吹风", "电动牙刷", "剃须刀", "吸尘器"]),
+            ("3C数码", ["手机", "充电", "数据线", "耳机", "键盘", "鼠标", "电脑", "平板", "相机", "音箱", "手表"]),
+            ("宠物园艺", ["猫", "狗", "宠物", "鱼", "花盆", "多肉"]),
+            ("运动户外", ["瑜伽", "哑铃", "跳绳", "篮球", "足球", "羽毛球", "帐篷", "露营", "登山", "钓"]),
+            ("汽车用品", ["汽车", "车载", "洗车", "机油", "玻璃水"]),
+            ("图书文娱", ["笔", "文具", "笔记本", "本子", "书", "绘本", "文件夹", "打印"]),
+            ("家居生活", ["杯", "锅", "碗", "盘", "收纳", "床", "被", "枕", "桌", "椅", "柜"]),
+        ]
+        cat = "其他"
+        for cname, kws in rules:
+            if any(w in txt for w in kws):
+                cat = cname
+                break
+        row["category"] = cat
+        ex["category_l1"] = cat
+        if kw:
+            ex["source_keyword"] = kw
+        row["extra_json"] = _j.dumps(ex, ensure_ascii=False)
+        row["truth_label"] = NA_
+        return row
+
+
+
+def _dd_candidate_pid_stream(client, seed_pids, keywords, sort_type="sales_1", include_books=False, max_kw_pages=20):
+    """商品粒度候选 pid 生成器：种子优先 + 跨关键词轮转翻页（避免单词深翻风控），关键词枯竭自动剔除。"""
+    for p in seed_pids:
+        yield p, None
+    kw_exhausted = set()
+    seen_pid = set(str(p) for p in seed_pids)
+    for page_no in range(1, max_kw_pages + 1):
+        new_in_round = 0
+        for kw in keywords:
+            if kw in kw_exhausted:
+                continue
+            try:
+                prods = client.search_products(kw, page=page_no, sort_type=sort_type)
+            except RiskBlocked:
+                raise
+            except TransientNetworkError as e:
+                print(f"  [搜索网络波动] {kw} p{page_no}: {str(e)[:60]}", flush=True)
+                continue
+            except Exception as e:
+                print(f"  [搜索跳过] {kw} p{page_no}: {type(e).__name__} {str(e)[:60]}", flush=True)
+                continue
+            if not prods:
+                kw_exhausted.add(kw)
+                continue
+            got_kw = 0
+            for p in prods:
+                pid = str(p.get("pid") or "")
+                if not pid or pid in seen_pid:
+                    continue
+                if not include_books and (p.get("is_publication") == "1" or str(p.get("cat_paths", "")).startswith("01.")):
+                    continue
+                seen_pid.add(pid)
+                new_in_round += 1
+                got_kw += 1
+                yield pid, kw
+            if got_kw == 0 and page_no >= 3:
+                kw_exhausted.add(kw)
+        print(f"  [候选扩池] 搜索第 {page_no} 轮完成，本轮新增候选 pid {new_in_round} 个，活跃关键词 {len(keywords) - len(kw_exhausted)}/{len(keywords)}", flush=True)
+        if len(kw_exhausted) >= len(keywords):
+            return
+
+
+def run_product_unit(args):
+    """商品粒度模式（--unit product）：每行一个唯一商品 pid（spu_id），行数 == 唯一商品数。
+    - 支持 --category-profile 锁定单一类别：只用该画像关键词扩池（跨关键词轮转），强制不混入图书（图书不是本组四类中的任何一类），
+      并按商品详情标题做 apply_profile_category 严格过滤；该平台该类别真实候选不足时如实返回已有数量与退出码 3，绝不拿其它类凑数。
+    - 三核心（标题/价格/商品图）100% 有值；有未重复评论则填 1 条代表评论，无评论则评论字段如实 NA、review_image_urls="[]"。
+    """
+    from category_utils import DEFAULT_PRODUCT_KEYWORDS, CATEGORY_PROFILES, apply_profile_category
+
+    profile_key = getattr(args, "category_profile", "") or ""
+    category_name = (getattr(args, "category_name", "") or "").strip()
+    profile = CATEGORY_PROFILES.get(profile_key) if profile_key else None
+    max_pages_kw = max(1, int(getattr(args, "max_pages_per_kw", 24) or 24))
+    target = int(args.target_products or args.limit)
+
+    raw_rows = prepare_output_file(args.out, args.resume, args.overwrite)
+    rows, seen_spu, used_rids = [], set(), set()
+    for r in raw_rows:
+        s = str(r.get("spu_id") or "")
+        if not s or s == NA or s in seen_spu:
+            continue
+        rid = r.get("review_id")
+        if rid not in (None, "", NA) and rid in used_rids:
+            continue
+        seen_spu.add(s)
+        if rid not in (None, "", NA):
+            used_rids.add(rid)
+        rows.append(r)
+
+    sleep = max(float(args.sleep), SAFE_MIN_SLEEP)
+    client = DangdangMobileClient(sleep=sleep, proxy=args.proxy)
+    t0 = time.time()
+
+    seed_raw = args.seed_pids if args.seed_pids is not None else ""
+    seed_pids = [p.strip() for p in seed_raw.split(",") if p.strip().isdigit()]
+    if args.seed_pids_file and os.path.exists(args.seed_pids_file):
+        for p in re.split(r"[,\s]+", open(args.seed_pids_file, encoding="utf-8-sig").read()):
+            if p.strip().isdigit() and p.strip() not in seed_pids:
+                seed_pids.append(p.strip())
+
+    kw_list = [k.strip() for k in (args.keywords or "").split(",") if k.strip()]
+    for k in (profile["keywords"] if profile else DEFAULT_PRODUCT_KEYWORDS):
+        if k not in kw_list:
+            kw_list.append(k)
+
+    cat_disp = category_name or (profile["category_name"] if profile else "")
+    print(f"[商品模式启动] 模式={'单一类别【' + cat_disp + '】' if profile else '全品类'}；目标唯一商品 {target} 个（已有 {len(rows)}）；"
+          f"种子 {len(seed_pids)} 个，候选关键词 {len(kw_list)} 个（每词最多 {max_pages_kw} 页），请求基础间隔 >= {sleep}s，免登录匿名采集（严禁图书凑数）", flush=True)
+
+    stopped_reason = "candidate_pool_exhausted"
+    skipped_invalid, skipped_err, skipped_cat = 0, 0, 0
+    try:
+        for pid, kw in _dd_candidate_pid_stream(client, seed_pids, kw_list, sort_type=args.sort_type,
+                                               include_books=False, max_kw_pages=max_pages_kw):
+            if len(rows) >= target:
+                break
+            if pid in seen_spu:
+                continue
+            seen_spu.add(pid)
+
+            try:
+                prod = client.get_product(pid)
+            except RiskBlocked:
+                raise
+            except Exception as e:
+                skipped_err += 1
+                print(f"  [商品页异常跳过] pid={pid}: {type(e).__name__} {str(e)[:60]}", flush=True)
+                continue
+            if not prod or not prod.get("_ok"):
+                skipped_invalid += 1
+                continue
+
+            # 先用详情标题做画像过滤（非本类直接跳过，省掉一次评论接口请求）
+            if profile_key:
+                from category_profiles import match_category_profile
+                if not match_category_profile(prod.get("title") or "", prod.get("spu_desc") or "", profile_key):
+                    skipped_cat += 1
+                    continue
+
+            crawl_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            p1_list, p1 = [], {}
+            try:
+                p1 = client.get_review_page1(prod)
+                p1_list = p1.get("comments") or []
+            except RiskBlocked:
+                raise
+            except Exception as e:
+                print(f"  [评论首页暂缺，保留商品三核心] pid={pid}: {type(e).__name__} {str(e)[:60]}", flush=True)
+            prod["app_summary"] = p1.get("app_summary") or {}
+
+            chosen_c = None
+            for c in p1_list:
+                rid = c.get("review_id")
+                if rid in (None, "", NA) or rid in used_rids:
+                    continue
+                chosen_c = c
+                break
+            if chosen_c is not None:
+                r = to_row(chosen_c, prod, crawl_time)
+            else:
+                r = to_row({"review_id": NA}, prod, crawl_time)
+                r["sku_id"] = NA
+            if not core_ok(r):
+                skipped_invalid += 1
+                continue
+
+            r["record_id"] = f"dd_prod_{pid}"
+            r["review_image_urls"] = r.get("review_image_urls") if r.get("review_image_urls") not in (None, "") else "[]"
+            r["truth_label"] = NA
+            full_path = ""
+            try:
+                full_path = (json.loads(r.get("extra_json") or "{}") or {}).get("category_full_path") or ""
+            except Exception:
+                full_path = ""
+            if not apply_profile_category(r, profile_key=profile_key, category_name=category_name,
+                                          kw=kw or "", full_path=full_path, leaf_name=prod.get("category") or ""):
+                skipped_cat += 1
+                continue
+            try:
+                ex = json.loads(r["extra_json"])
+            except Exception:
+                ex = {}
+            ex["unit_mode"] = "product"
+            if chosen_c is None:
+                ex["no_review_for_item"] = True
+            r["extra_json"] = as_json(ex)
+            if chosen_c is not None:
+                used_rids.add(chosen_c["review_id"])
+
+            rows.append(r)
+            if len(rows) % 5 == 0 or len(rows) >= target:
+                save_csv(args.out, rows)
+                el = time.time() - t0
+                rev_rows = sum(1 for x in rows if x.get("review_id") not in (None, "", NA))
+                print(f"  [商品模式进度] 唯一商品 {len(rows)}/{target}（带评论 {rev_rows} 行）| 非本类过滤 {skipped_cat} | "
+                      f"无三核心跳过 {skipped_invalid} | 已运行 {el/3600:.2f}h", flush=True)
+        if len(rows) >= target:
+            stopped_reason = "target_reached"
+    except RiskBlocked as e:
+        stopped_reason = f"risk_control_stopped: {e}"
+        print(f"[风控停止] {e} 已原子保存 {len(rows)} 个商品到 {args.out}。处理验证后用相同命令加 --resume 续跑。", flush=True)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        stopped_reason = f"error: {type(e).__name__}: {e}"
+
+    save_csv(args.out, rows)
+    rev_rows = sum(1 for x in rows if x.get("review_id") not in (None, "", NA))
+    stats = {
+        "platform": "dangdang", "unit": "product",
+        "category_profile": profile_key or NA, "category_name": (cat_disp or NA),
+        "target_unique_products": target, "collected_unique_products": len(rows),
+        "rows_with_review": rev_rows,
+        "core_check": {"all_three_core_ok_pct": round(sum(1 for r in rows if core_ok(r)) * 100.0 / len(rows), 2) if rows else 0.0},
+        "skipped_invalid_core": skipped_invalid, "skipped_off_category": skipped_cat,
+        "elapsed_seconds": round(time.time() - t0, 1), "stopped_reason": stopped_reason,
+    }
+    with open(os.path.splitext(args.out)[0] + "_stats.json", "w", encoding="utf-8") as f:
+        json.dump(stats, f, ensure_ascii=False, indent=2)
+    print(f"[商品模式结束] 唯一商品 {len(rows)}/{target}（带评论 {rev_rows} 行）-> {args.out}；三核心达标率={stats['core_check']['all_three_core_ok_pct']}%；原因={stopped_reason}", flush=True)
+    if len(rows) < target:
+        print(f"[重要提示] 当前平台可采到的【{cat_disp or '目标类别'}】候选已耗尽或达页数上限，实际仅 {len(rows)} 个唯一商品（目标 {target}）。"
+              f"脚本绝不拿其它类别或重复商品凑数，请向组长如实汇报该平台此类目供给量。", flush=True)
+    print(f"交付前请运行：python verify_output.py --csv {args.out} --unit product --platform dangdang --min-products {min(len(rows), target)}", flush=True)
+    if stopped_reason.startswith("risk_control"):
+        return 2
+    return 0 if len(rows) >= target else 3
+
+
 def main():
     ap = argparse.ArgumentParser(description="当当移动端匿名评论采集器（38列统一字段、强制三核心字段）")
     default_seeds = "1309821137,1364193367,1438138285,1322754872,1477608567,1218675086,1218673686,1218836186,1358395530,1499520450"
@@ -935,9 +1195,8 @@ def main():
                     help=f"优先入池的种子商品 pid（逗号分隔）。不传且未给 --seed-pids-file 时使用内置种子：{default_seeds}")
     ap.add_argument("--seed-pids-file", default="",
                     help="从 txt 文件读取种子 pid（逗号/空格/换行分隔，一行一个最佳），适合大批量共享商品池；给了该文件则不再自动混入内置种子")
-    ap.add_argument("--keywords",
-                    default="积木拼装玩具,滴露消毒液,良品铺子,电磁炉家用",
-                    help="跨品类选品关键词（逗号分隔；传空字符串 \"\" 可跳过搜索只用 seed-pids）")
+    ap.add_argument("--keywords", default="",
+                    help="搜索关键词（逗号分隔）。不传时：商品模式用 --category-profile 画像词库或全品类词库；评论模式用默认词")
     ap.add_argument("--sort-type", default="sales_1", help="搜索排序类型（官方 nav.tpl：sales_1 销量、default_0 默认、score_1 好评），默认 sales_1")
     ap.add_argument("--include-books", action="store_true",
                     help="搜索候选中包含图书（默认仅保留 is_publication!='1' 且类目非 01. 开头的非图书实物商品；显式 seed-pids 不受此过滤影响）")
@@ -952,7 +1211,13 @@ def main():
     ap.add_argument("--out", default="dangdang_reviews.csv", help="输出 CSV 路径（已存在且非空时须加 --resume 或 --overwrite，否则退出码 4 拒绝覆盖）")
     ap.add_argument("--resume", action="store_true", help="从 --out 已有 CSV 恢复行与 review_id 去重集合继续采集")
     ap.add_argument("--overwrite", action="store_true", help="显式允许覆盖 --out 已有文件（与 --resume 同时给时以 --resume 为准）")
+    ap.add_argument("--unit", choices=["review", "product"], default="review", help="review=按评论条数（默认旧模式）；product=按唯一商品计数（每行一个不同 pid）")
+    ap.add_argument("--target-products", type=int, default=None, help="商品粒度模式下的目标唯一商品数（不给则取 --limit 数值）")
+    from category_utils import add_category_unit_args
+    add_category_unit_args(ap)
     args = ap.parse_args()
+    if getattr(args, "unit", "review") == "product":
+        return run_product_unit(args)
 
     if args.seed_pids_file and not os.path.exists(args.seed_pids_file):
         print(f"[错误] --seed-pids-file 文件不存在：{args.seed_pids_file}", flush=True)
@@ -976,7 +1241,7 @@ def main():
             p = p.strip()
             if p.isdigit() and p not in seed_pids:
                 seed_pids.append(p)
-    keywords = [k.strip() for k in args.keywords.split(",") if k.strip()]
+    keywords = [k.strip() for k in (args.keywords or "积木拼装玩具,滴露消毒液,良品铺子,电磁炉家用").split(",") if k.strip()]
 
     prod_map, js_map, next_pg, pages_per_item, added_per_item = {}, {}, {}, {}, {}
 

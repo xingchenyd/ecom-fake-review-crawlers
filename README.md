@@ -9,7 +9,151 @@
 
 ---
 
-## 0. 组员分工与标准操作流程（SOP · 一人一个平台，照着做即可）
+## ★ 最新分工 SOP（2026-12-25 起执行）：每人一个商品类别，只爬 20,000 个唯一商品
+
+> **本节是当前最高优先级操作规范**，取代下方旧「一人一个平台按评论/300 条」的采集口径。旧第 0 节保留作字段背景参考；凡与下文冲突之处（计数单位、分工维度、目标条数），一律以下文为准。
+
+### A. 我们怎么分工、爬什么、为什么不许串类
+
+后续用 **CNN + 图像/文本描述/价格等多模态特征**判别商品真假与“图文不符”（例如标题写书、图片却是别的实物），所以每人只负责 **一个商品类别**、**20,000 个唯一商品**：
+
+| 分工类别（写入 `category` 列的值） | `--category-profile` 参数值 | 负责人/组别 | 收什么 | 明确不收什么（跨组防重叠边界） |
+|---|---|---|---|---|
+| `羽绒服` | `down_jacket` | 组员 A | 羽绒服外套（长款/短款/轻薄/儿童/鹅绒鸭绒等） | 羽绒被、羽绒枕、羽绒裤（归家居）、羽绒马甲、羽绒服清洗剂 |
+| `数码` | `digital` | 组员 B | 3C 数码（手机/耳机/电脑/平板/智能手表/相机/无人机/键鼠/充电配件） | 大家电与小家电（冰箱/洗衣机/电饭煲/吹风机/电风扇等）、手机维修零件 |
+| `家居` | `home` | 组员 C | 家居日用/收纳/餐厨锅具/水杯水壶/家纺床品/窗帘地毯/家清纸品/家居香薰 | 个人洗护（洗发水/沐浴露/牙膏/护肤品归美妆个护）、羽绒服、家电、数码 |
+| `美妆个护` | `beauty` | 组长（淘宝） | 有品牌包装的彩妆/护肤/香水/个人洗护（洗发护发/沐浴/口腔） | 化妆品收纳盒/空瓶分装/纯化妆工具/美容仪器/家居香薰/洗衣液 |
+
+**`category` 与类别元数据口径（为了四人数据能直接合并训练模型）**：
+- `category` 列固定写上面的分工类别名（如 `羽绒服`、`数码`、`家居`、`美妆个护`），**不要**写成 15 大类宽口径或平台数字 ID，这样合并后 `groupby('category')` 就直接对应四个人的类别。
+- 细分小类（如 `口红唇釉`、`精华`、`长款羽绒服`、`耳机音频` 等）写在 **`extra_json.sub_category`**。
+- 统一 15 个中文一级大类写在 **`extra_json.category_l1`**；平台原始类目 ID 或原始类目名备份在 **`extra_json.category_id_raw`**（当当完整中文类目路径还在 `extra_json.category_full_path`）。
+- 脚本内置严格标题过滤：非本类商品、收纳盒、空瓶、维修零件、图书（非本组类别）等一律不写入主表。**平台该类别真实候选不足 2 万时，脚本会保存真实数量并以退出码 3 结束——绝不拿其它类别凑数，你也绝不允许手工改数据凑数。**
+
+### B. 十条铁律（违反任何一条都可能导致账号被封或全组数据作废）
+
+1. **按「商品数目」计数，不是按评论数目**：主表 **1 行 = 1 个唯一 `spu_id`**，`行数 == 唯一 spu_id 数`，目标 `--target-products 20000`。严禁同一商品复制多行或靠刷评论凑够 2 万行。
+2. **三核心（商品图 / 商品描述 / 商品价格）必须 100%**：
+   - `product_title`（标题，长度 ≥ 2）、`spu_desc`（商品描述，非空，脚本保证缺独立描述时回退标题/卖点）、`price`（正数价格）、商品图 `spu_image_urls`（非空合法 URL 数组）。缺任一核心直接丢弃，绝不写入。
+3. **商品图与买家秀图严格分离（0 URL 重叠）**：`review_image_urls` 里的图绝不混入 `spu_image_urls`/`sku_image_urls`（无买家秀图时统一填 `"[]"`）。
+4. **`truth_label` 恒为 `NA`**：爬取阶段**绝不写真假标签**（0/1/2/3 都留给后续人工与模型标注阶段）。
+5. **绝不伪造数据、不用公开数据集补齐**：所有记录必须实时来自平台接口/页面。
+6. **限速只许调高、绝不调低**：唯品会 `--sleep` 建议 `4`（代码硬下限 `3.0s`）、当当 `--sleep` 建议 `4`（硬下限 `2.0s`）、闲鱼 `--sleep` 建议 `4`（硬下限 `2.0s`）、淘宝 `--search-sleep 15 --detail-sleep 15`（硬下限 `12s`）。不要改源码里的 `SAFE_MIN_SLEEP` 常量去提速。
+7. **风控即停，绝不硬刚**：遇到滑块、`TFS`、`RGV587`、被踢回登录页、连续网络异常，脚本**立即原子保存断点并停止（退出码 `2`）**。不要写循环脚本自动重启硬刚，不用打码平台绕过。人工在对应浏览器完成验证/重新登录后，**在原命令后加 `--resume`** 续跑。
+8. **防误覆盖（退出码 4）**：`--out` 文件已存在且非空时，不加 `--resume` 或 `--overwrite` 脚本会拒绝执行（退出码 `4`），保护旧成果。**想接着采就加 `--resume`，想换一批就换新的 `--out` 文件名，不要随便 `--overwrite`。**
+9. **绝对不要用 Excel 打开 CSV 后再「另存为 CSV」**：19 位 `spu_id`/`review_id` 会被转成科学计数法永久损坏精度。要看数据请转 `.xlsx` 副本查看，原 CSV 不动。合并多个文件用 `python verify_output.py --merge a.csv b.csv --unit product --out merged.csv`（按 `spu_id` 去重）。
+10. **一人一账号、国内直连**：唯品会/闲鱼各用自己账号登录；不要用海外代理（`--proxy` 保持默认空，国内网络直连）。`*_login_state.json` 是账号凭证，只存在本机，不上传 GitHub、不发群。
+
+### C. 环境准备与离线自测（所有平台先做这一步）
+
+```bash
+# 克隆仓库（若已克隆过，进目录执行 git pull）
+git clone https://github.com/xingchenyd/ecom-fake-review-crawlers.git
+cd ecom-fake-review-crawlers
+
+# 安装依赖（推荐 Python 3.10+）
+pip install -r requirements.txt
+python -m playwright install chromium   # Windows 上若装有 Edge 也会自动优先调用 Edge
+
+# 离线自测（不联网、不需要登录）：验证商品模式、类别过滤、断点续跑与验收工具全部正常
+python test_product_unit_offline.py
+# 看到「全部三平台 Mock 商品模式离线测试全部通过」即说明环境就绪。
+```
+
+### D. 各平台正式采集命令（按你拿到的【平台 + 类别画像】选对应小节）
+
+把下文 `<PROFILE>` 换成你的类别画像（`down_jacket` / `digital` / `home` / `beauty`），`<CATEGORY_CN>` 换成类别中文名（`羽绒服` / `数码` / `家居` / `美妆个护`），`<PLAT>` 换成平台名（`vip` / `dangdang` / `xianyu` / `taobao`）。建议输出统一命名为 `<PLAT>_<PROFILE>_20000.csv`（例如 `vip_down_jacket_20000.csv`）。
+
+#### D.1 唯品会（`vip`，需扫码登录）
+```bash
+# 1) 扫码登录导出登录态（生成 vip_login_state.json，含 PASSPORT_ACCESS_TOKEN）
+python export_login_state.py --platform vip --out vip_login_state.json
+
+# 2) 启动 2 万商品采集（按你的类别替换 --category-profile）
+python vip_crawler.py --state vip_login_state.json --unit product --target-products 20000 \
+  --category-profile <PROFILE> --sleep 4 --out vip_<PROFILE>_20000.csv
+
+# 若中途退出（风控码 2 / 网络中断等），人工处理后【原命令加 --resume】续跑：
+python vip_crawler.py --state vip_login_state.json --unit product --target-products 20000 \
+  --category-profile <PROFILE> --sleep 4 --out vip_<PROFILE>_20000.csv --resume
+```
+- 商品模式自带两段式链路（搜索 productId → 映射真 spuId 与标题粗筛 → 评论接口取 `reputationProduct` 三核心与代表评论），并强校验返回 `spuIdStr == 请求 spuId`，绝不跨商品串数据。
+- **唯品会无评论、无三核心来源或评论全重复的商品会跳过**，主表每条都有商品三核心并附 1 条真实评论。
+- **TFS 风控提示**：唯品会搜索/映射接口对部分校园网共享 IP 会弹 TFS 滑块（code `11000`），遇到即退出码 `2` 停机；先人工在浏览器完成滑块验证，或换干净的国内家庭网络后加 `--resume` 续跑，绝不绕过。
+
+#### D.2 当当（`dangdang`，免登录匿名采集）
+```bash
+python dangdang_crawler.py --unit product --target-products 20000 \
+  --category-profile <PROFILE> --sleep 4 --out dangdang_<PROFILE>_20000.csv
+
+# 中途停止后续跑加 --resume：
+python dangdang_crawler.py --unit product --target-products 20000 \
+  --category-profile <PROFILE> --sleep 4 --out dangdang_<PROFILE>_20000.csv --resume
+```
+- **重要供给提醒**：当当以图书为主，非图书实物（尤其羽绒服等服装）候选池较小。商品模式**已强制排除图书**（即使你误加 `--include-books` 也不会生效），且严格过滤非本类商品。
+- 有真实评论的商品附带 1 条代表评论；无评论但三核心完整的商品保留为一行（评论字段为 `NA`、`review_image_urls="[]"`），商品模式验收允许 `review_date` 为 `NA`。
+- 如果该平台该类别真实候选耗尽仍不足 2 万，脚本会**保留全部已采到的真实商品并以退出码 `3` 结束**，打印供给不足提示。此时**请如实把实际商品数和 `<out>_stats.json` 发给组长**，由组长决定是否换平台补这一类，绝不要私自跨类凑数。
+
+#### D.3 闲鱼（`xianyu`，需扫码登录闲鱼）
+```bash
+# 1) 扫码登录导出登录态（支持 --platform xianyu，生成 xianyu_login_state.json）
+python export_login_state.py --platform xianyu --out xianyu_login_state.json
+
+# 2) 启动 2 万商品采集
+python xianyu_crawler.py --state xianyu_login_state.json --unit product --target-products 20000 \
+  --category-profile <PROFILE> --sleep 4 --out xianyu_<PROFILE>_20000.csv
+
+# 中途停止后【原命令加 --resume】续跑（已修复旧版 --resume 覆盖丢行 bug）：
+python xianyu_crawler.py --state xianyu_login_state.json --unit product --target-products 20000 \
+  --category-profile <PROFILE> --sleep 4 --out xianyu_<PROFILE>_20000.csv --resume
+```
+- **闲鱼字段与评论口径特别说明（写报告必看）**：
+  - `spu_id` = 闲鱼商品 `item_id`（个人闲置单品的发布 ID，每行一个不同商品）。商品图 `spu_image_urls` 来自详情 `imageInfos`（卖家上传的商品实拍图，非品牌精修官方图，`extra_json.image_type="seller_listing_photo"`）。
+  - 闲鱼**没有商品级评论区**，评价挂在**卖家**名下（`extra_json.review_source="seller_trade_rate"`，`cardData.itemId=0`）。商品模式只附带该卖家评价中 **全局未使用过** 的 1 条真实评价，保证非 `NA` 的 `review_id` 绝不重复；卖家的评价被前序商品用完后，后续同卖家商品行的评论字段如实填 `NA`（`extra_json.review_attached=false`），绝不把一条评价复制到多个商品凑数。做真假模型时请把 `review_text`/`review_rating` 理解为**卖家信誉特征**而非该商品的买家反馈！
+  - 卖家城市已补存到 **`extra_json.seller_city`**（发布地/发货地在 `ship_from` 与 `extra_json.publish_city`）；卖家昵称在 `shop_name`（`shop_id` 为卖家 ID）；发布时间/浏览数/想要数/收藏数/运费/商品状态分别在 `extra_json.publish_time / browse_cnt / want_cnt / collect_cnt / transport_fee / item_status`；品牌型号属性在 `product_attrs`（已修复为**合法 JSON 对象**）；`review_date`/`review_time` 已规范为 `YYYY-MM-DD` / `HH:MM:SS`。
+
+#### D.4 淘宝（`taobao`，独立专用 Edge + CDP，组长在用）
+```bash
+# 1) 用独立 user-data-dir 启动带 9222 调试端口的 Edge 并手动扫码登录淘宝（登录态不注入其它浏览器）
+# 2) 启动两阶段采集（阶段 1 搜索卡片快速保底 2 万个三核心商品；阶段 2 安全限速滚动补详情与内嵌 rateVO 真实评论）
+python taobao_20k_crawler.py --category-profile beauty --target-products 20000 --phase all \
+  --search-sleep 15 --detail-sleep 15 --attach-cdp http://127.0.0.1:9222 --out taobao_beauty_20000.csv
+
+# 断点续跑（同样加 --resume）：
+python taobao_20k_crawler.py --category-profile beauty --target-products 20000 --phase all \
+  --search-sleep 15 --detail-sleep 15 --attach-cdp http://127.0.0.1:9222 --out taobao_beauty_20000.csv --resume
+```
+- 淘宝详情页风控很敏感（实测 8s 间隔连续打开约 20 个商品即触发踢登录），故 `--detail-sleep` 硬下限 `12s`、默认 `15s` 加随机抖动和每 15 个长休，绝不调低。
+
+### E. 交付前统一验收（必须通过！）
+
+每个平台采完后，运行仓库自带的 `verify_output.py`（商品粒度验收）：
+
+```bash
+# 以唯品会为例（--platform 换成你实际的平台：vip / dangdang / xianyu / taobao）
+python verify_output.py --csv <你的csv路径> --platform <PLAT> --unit product --min-products 20000
+```
+
+`--unit product` 会检查以下全部项目，全部通过输出 `PASS`（退出码 `0`）：
+- 表头与统一 **38 列**逐字一致；
+- `spu_id` 非 `NA` 且全局唯一（**`唯一 spu_id 数 == 行数`**，`--min-products 20000` 要求至少 20,000 个）；
+- `record_id` 唯一；非 `NA` 的 `review_id` 全局互不重复；
+- 三核心 100%（`product_title` 非空、`price` 正数、商品图数组非空合法）；
+- `review_image_urls` 全部是合法 JSON 数组，且与商品图 **0 URL 重叠**；
+- `review_date` 为合法 `YYYY-MM-DD`（商品模式允许 `NA`），`review_time` 为 `HH:MM:SS` 或 `NA`；
+- `product_attrs` / `image_flags` / `extra_json` 非 `NA` 时均为合法 **JSON 对象**；
+- `truth_label` **100% 为 `NA`**。
+
+> 如果因平台供给上限返回退出码 `3`（未达 20,000），除 `--min-products` 改成你的实际唯一商品数（或直接去掉 `--min-products` 检查三核心与去重）验证数据格式合格外，**必须同时向组长报告实际唯一商品数、平台供给耗尽原因和 `_stats.json`**。未通过验收的文件不要交。
+
+### F. 交付给组长的文件清单（方便写小组报告分工）
+1. 主数据文件：`<PLAT>_<PROFILE>_20000.csv`（UTF-8 with BOM，38 列原样）。
+2. 采集统计文件：`<PLAT>_<PROFILE>_20000_stats.json`（唯品会/当当/闲鱼自动生成，含目标商品数、实际唯一商品数、跳过原因统计、停止原因 `stopped_reason`；淘宝对应 `*_runstate.json`）。
+3. 一段说明文字：**负责人姓名/分工平台与类别、使用的仓库 commit 版本、实际运行命令、验收命令输出结果（PASS / 商品数）、遇到的风控停机次数与处理方式**。小组报告将据此写明每个人具体完成的工作。
+
+---
+
+## 0. 历史参考 SOP（早期“一人一个平台、按评论/300 条”口径，已被上方最新分工 SOP 取代）
 
 > 本节写给组内实际执行采集的同学。**请完整读完第 0 节再开始跑**；第 1~8 节是实测数据结果、字段口径与技术原理备查。
 

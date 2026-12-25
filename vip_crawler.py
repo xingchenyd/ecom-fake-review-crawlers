@@ -546,12 +546,282 @@ def prepare_output_file(path, resume=False, overwrite=False):
     return out
 
 
+# ---- 商品粒度模式（--unit product）公共工具导入（支持未下载 category_utils.py 时单文件兜底）----
+try:
+    from category_utils import DEFAULT_PRODUCT_KEYWORDS, apply_l1_category
+except Exception:
+    DEFAULT_PRODUCT_KEYWORDS = [
+        "连衣裙", "外套", "卫衣", "运动鞋", "保温杯", "水杯", "咖啡", "茶叶", "坚果", "牛奶", "面膜", "洗面奶", "洗发水",
+        "口红", "粉底液", "抽纸", "洗衣液", "垃圾袋", "收纳箱", "床单", "枕头", "被子", "电饭煲", "空气炸锅", "吹风机",
+        "电水壶", "吸尘器", "手机壳", "充电宝", "数据线", "蓝牙耳机", "键盘", "鼠标", "纸尿裤", "奶瓶", "积木", "毛绒玩具",
+        "瑜伽垫", "哑铃", "跳绳", "帐篷", "鱼竿", "猫粮", "狗粮", "猫砂", "中性笔", "笔记本", "螺丝刀", "插座", "项链", "戒指",
+    ]
+    def apply_l1_category(row, kw="", full_path="", leaf_name=""):
+        import json as _j
+        NA_ = "NA"
+        ex = {}
+        try:
+            ex = _j.loads(row.get("extra_json") or "{}")
+        except Exception:
+            ex = {}
+        old = row.get("category")
+        if old and old != NA_ and str(old) not in ex.get("category_id_raw", str(old)):
+            ex.setdefault("category_id_raw", str(old))
+        txt = f"{kw} {row.get('product_title', '')} {row.get('spu_desc', '')} {full_path}"
+        rules = [
+            ("食品饮料", ["咖啡", "茶", "零食", "坚果", "奶", "米", "面", "酒", "饮料", "巧克力", "饼干"]),
+            ("服装鞋包", ["裙", "裤", "T恤", "衫", "衣", "外套", "鞋", "靴", "包", "箱", "内衣", "袜"]),
+            ("美妆个护", ["口红", "面膜", "洁面", "洗面", "护肤", "霜", "乳", "洗发", "护发", "沐浴", "牙膏", "香水", "防晒", "眼影"]),
+            ("母婴玩具", ["婴儿", "宝宝", "纸尿裤", "奶瓶", "积木", "玩具", "乐高", "拼图"]),
+            ("家用电器", ["电饭煲", "炸锅", "微波炉", "冰箱", "洗衣机", "空调", "电视", "风扇", "吹风机", "电吹风", "电动牙刷", "剃须刀", "吸尘器"]),
+            ("3C数码", ["手机", "充电", "数据线", "耳机", "键盘", "鼠标", "电脑", "平板", "相机", "音箱", "手表"]),
+            ("宠物园艺", ["猫", "狗", "宠物", "鱼", "花盆", "多肉"]),
+            ("运动户外", ["瑜伽", "哑铃", "跳绳", "篮球", "足球", "羽毛球", "帐篷", "露营", "登山", "钓"]),
+            ("汽车用品", ["汽车", "车载", "洗车", "机油", "玻璃水"]),
+            ("图书文娱", ["笔", "文具", "笔记本", "本子", "书", "绘本", "文件夹", "打印"]),
+            ("家居生活", ["杯", "锅", "碗", "盘", "收纳", "床", "被", "枕", "桌", "椅", "柜"]),
+        ]
+        cat = "其他"
+        for cname, kws in rules:
+            if any(w in txt for w in kws):
+                cat = cname
+                break
+        row["category"] = cat
+        ex["category_l1"] = cat
+        if kw:
+            ex["source_keyword"] = kw
+        row["extra_json"] = _j.dumps(ex, ensure_ascii=False)
+        row["truth_label"] = NA_
+        return row
+
+
+
+def run_product_unit(args):
+    """商品粒度模式（--unit product）：主表每行一个唯一 spu_id，行数 == 唯一 spu_id 数。
+    - 支持 --category-profile 锁定单一类别（羽绒服/数码/家居/美妆个护）：关键词库只取该画像词库（跨子类轮转），
+      先用 productId->spuId 映射接口标题粗筛，再用正式商品标题精筛（apply_profile_category），非本类绝不凑数；
+    - 三核心（标题/价格/官方商品图）100% 来自 reputationProduct；每商品取第 1 页第 1 条未重复的真实评论；
+    - 全程复用 client 内置 _pace() 限速与 TFS 风控停机（退出码 2 原子落盘，--resume 可续跑）。
+    """
+    from category_utils import DEFAULT_PRODUCT_KEYWORDS, CATEGORY_PROFILES, match_category_profile, apply_profile_category
+
+    profile_key = getattr(args, "category_profile", "") or ""
+    category_name = (getattr(args, "category_name", "") or "").strip()
+    profile = CATEGORY_PROFILES.get(profile_key) if profile_key else None
+    max_pages_kw = max(1, int(getattr(args, "max_pages_per_kw", 24) or 24))
+    target = int(args.target_products or args.limit)
+
+    raw_rows = prepare_output_file(args.out, args.resume, args.overwrite)
+    rows, seen_spu, used_rids = [], set(), set()
+    for r in raw_rows:
+        s = str(r.get("spu_id") or "")
+        if not s or s == NA or s in seen_spu:
+            continue
+        rid = r.get("review_id")
+        if rid not in (None, "", NA) and rid in used_rids:
+            continue
+        seen_spu.add(s)
+        if rid not in (None, "", NA):
+            used_rids.add(rid)
+        rows.append(r)
+
+    sleep = max(float(args.sleep), SAFE_MIN_SLEEP)
+    client = VipClient(args.state, sleep=sleep, proxy=args.proxy)
+    if not client.has_token:
+        print("[错误] --state 中缺少唯品会 PASSPORT_ACCESS_TOKEN（请先用 python export_login_state.py --platform vip 登录导出）。", flush=True)
+        return 1
+
+    t0 = time.time()
+    kw_list = [k.strip() for k in (args.keywords or "").split(",") if k.strip()]
+    for k in (profile["keywords"] if profile else DEFAULT_PRODUCT_KEYWORDS):
+        if k not in kw_list:
+            kw_list.append(k)
+    init_cap = min(max_pages_kw, max(6, int(args.search_pages_per_kw or 2) if int(args.search_pages_per_kw or 2) >= 6 else 6))
+    cat_disp = category_name or (profile["category_name"] if profile else "")
+
+    print(f"[商品模式启动] 模式={'单一类别【' + cat_disp + '】' if profile else '全品类'}；"
+          f"目标唯一商品 {target} 个（已有 {len(rows)}）；关键词 {len(kw_list)} 个，初始页窗口每词 {init_cap} 页（单页60个productId，上限 {max_pages_kw} 页），"
+          f"接口基础间隔 >= {sleep}s", flush=True)
+
+    def _safe_map(chunk):
+        try:
+            return client.map_product_ids_to_spu(chunk) or []
+        except RiskBlocked:
+            raise
+        except Exception as e:
+            print(f"  [映射业务异常] {str(e)[:80]}，跳过该批", flush=True)
+            return []
+
+    def _map_to_yield(m, pid_kw, kw_fb, yielded):
+        s = str(m.get("spu_id") or "")
+        if not s or s in yielded:
+            return None
+        mtitle = m.get("title") or ""
+        if profile_key and mtitle and mtitle != NA and not match_category_profile(mtitle, "", profile_key):
+            yielded.add(s)
+            return None
+        yielded.add(s)
+        bsn, gid = m.get("brand_sn"), m.get("product_id")
+        ref = f"https://detail.vip.com/detail-{bsn}-{gid}.html" if (bsn and gid) else "https://detail.vip.com/"
+        return s, pid_kw.get(str(m.get("product_id") or ""), kw_fb), ref
+
+    def candidate_stream():
+        spu_in = [x.strip() for x in re.split(r"[,\s]+", args.spu_ids or "") if x.strip().isdigit()]
+        if args.spu_ids_file and os.path.exists(args.spu_ids_file):
+            for x in re.split(r"[,\s]+", open(args.spu_ids_file, encoding="utf-8-sig").read()):
+                if x.strip().isdigit() and x.strip() not in spu_in:
+                    spu_in.append(x.strip())
+        yielded = set()
+        for s in spu_in:
+            yielded.add(s)
+            yield s, None, "https://detail.vip.com/"
+
+        # 页窗口逐级扩大（如 6 -> 12 -> 18 -> 24），每一级内按页轮次跨关键词轮转，保证子类均衡
+        caps, c = [], init_cap
+        while True:
+            caps.append(c)
+            if c >= max_pages_kw:
+                break
+            c = min(max_pages_kw, c + max(6, init_cap))
+        exhausted = set()
+        prev_top = 0
+        for top in caps:
+            for p_idx in range(prev_top, top):
+                batch_pids, pid_kw = [], {}
+                for kw in kw_list:
+                    if kw in exhausted:
+                        continue
+                    try:
+                        pids = client.search_product_ids(kw, page_offset=p_idx * 60, batch=60)
+                    except RiskBlocked:
+                        raise
+                    except Exception as e:
+                        print(f"  [搜索业务提示] {kw} off={p_idx*60}: {str(e)[:80]}，跳过该页", flush=True)
+                        continue
+                    if not pids:
+                        exhausted.add(kw)
+                        continue
+                    for pid in pids:
+                        ps = str(pid)
+                        if ps not in pid_kw:
+                            pid_kw[ps] = kw
+                            batch_pids.append(ps)
+                    while len(batch_pids) >= 100:
+                        chunk, batch_pids = batch_pids[:100], batch_pids[100:]
+                        for m in _safe_map(chunk):
+                            it_y = _map_to_yield(m, pid_kw, kw, yielded)
+                            if it_y is not None:
+                                yield it_y
+                if batch_pids:
+                    kw_fb = batch_pids[0] and pid_kw.get(batch_pids[0], "")
+                    for m in _safe_map(batch_pids):
+                        it_y = _map_to_yield(m, pid_kw, kw_fb, yielded)
+                        if it_y is not None:
+                            yield it_y
+            prev_top = top
+            print(f"  [候选扩池] 跨子类轮转已覆盖至每词前 {top} 页，已耗尽关键词 {len(exhausted)}/{len(kw_list)}", flush=True)
+            if len(exhausted) >= len(kw_list):
+                return
+        return
+
+    stopped_reason = "candidate_pool_exhausted_or_window_cap"
+    skipped_candidates, skipped_mismatch, skipped_cat = 0, 0, 0
+    referer_map = {}
+    try:
+        for s, kw, ref in candidate_stream():
+            if len(rows) >= target:
+                break
+            if s in seen_spu:
+                skipped_candidates += 1
+                continue
+            seen_spu.add(s)  # 同一轮运行内同一候选只查一次
+
+            try:
+                items = client.get_comments(s, page=1, page_size=20, referer=ref or "https://detail.vip.com/")
+            except RiskBlocked:
+                raise
+            except Exception as e:
+                skipped_candidates += 1
+                print(f"  [商品接口异常跳过] spu={s}: {type(e).__name__} {str(e)[:60]}", flush=True)
+                continue
+
+            chosen = None
+            for it in items or []:
+                r = to_row(it, s, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), referer_spu_map=referer_map)
+                if r is None:
+                    skipped_mismatch += 1
+                    continue
+                rid = r.get("review_id")
+                if rid in (None, "", NA) or rid in used_rids:
+                    continue
+                if not core_ok(r):
+                    continue
+                chosen = r
+                break
+
+            if chosen is None:
+                skipped_candidates += 1
+                continue
+
+            chosen["record_id"] = f"vip_prod_{s}"
+            chosen["truth_label"] = NA
+            if chosen.get("review_time") in (None, ""):
+                chosen["review_time"] = NA
+            full_path = ""
+            if not apply_profile_category(chosen, profile_key=profile_key, category_name=category_name, kw=kw or "", full_path=full_path):
+                skipped_cat += 1
+                continue
+            try:
+                ex = json.loads(chosen["extra_json"])
+            except Exception:
+                ex = {}
+            ex["unit_mode"] = "product"
+            ex["representative_review_for_spu"] = True
+            chosen["extra_json"] = as_json(ex)
+
+            rows.append(chosen)
+            used_rids.add(chosen["review_id"])
+            if len(rows) % 5 == 0 or len(rows) >= target:
+                save_csv(args.out, rows)
+                el = time.time() - t0
+                spd = len(rows) * 3600.0 / el if el > 0 else 0
+                print(f"  [商品模式进度] 唯一商品 {len(rows)}/{target} | 本类过滤剔除 {skipped_cat} | 其他跳过 {skipped_candidates}，"
+                      f"已运行 {el/3600:.2f}h，约 {spd:.0f} 商品/h", flush=True)
+        if len(rows) >= target:
+            stopped_reason = "target_reached"
+    except RiskBlocked as e:
+        stopped_reason = f"risk_control_stopped: {e}"
+        print(f"[风控停止] {e} 已原子保存 {len(rows)} 个商品到 {args.out}。处理验证后用相同命令加 --resume 续跑。", flush=True)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        stopped_reason = f"error: {type(e).__name__}: {e}"
+
+    save_csv(args.out, rows)
+    stats = {
+        "platform": "vip", "unit": "product",
+        "category_profile": profile_key or NA, "category_name": (cat_disp or NA),
+        "target_unique_products": target, "collected_unique_products": len(rows),
+        "core_check": {"all_three_core_ok_pct": round(sum(1 for r in rows if core_ok(r)) * 100.0 / len(rows), 2) if rows else 0.0},
+        "skipped_candidates": skipped_candidates, "skipped_rows_spu_mismatch": skipped_mismatch,
+        "skipped_off_category": skipped_cat,
+        "elapsed_seconds": round(time.time() - t0, 1), "stopped_reason": stopped_reason,
+    }
+    with open(os.path.splitext(args.out)[0] + "_stats.json", "w", encoding="utf-8") as f:
+        json.dump(stats, f, ensure_ascii=False, indent=2)
+    print(f"[商品模式结束] 唯一商品 {len(rows)}/{target} -> {args.out}；三核心达标率={stats['core_check']['all_three_core_ok_pct']}%；原因={stopped_reason}", flush=True)
+    print(f"交付前请运行：python verify_output.py --csv {args.out} --unit product --platform vip --min-products {min(len(rows), target)}", flush=True)
+    if stopped_reason.startswith("risk_control"):
+        return 2
+    return 0 if len(rows) >= target else 3
+
+
 def main():
     ap = argparse.ArgumentParser(description="唯品会评论采集器（productId->spuId 正确链路，38列，强制三核心与 spuId 一致）")
     ap.add_argument("--state", required=True, help="Playwright storage_state JSON（含 .vip.com 登录 cookie）")
     ap.add_argument("--spu-ids", default="", help="可选：直接指定真实 spuId（逗号分隔），跳过 shopping 搜索与 module/list 接口（TFS 敏感 IP 推荐）")
     ap.add_argument("--spu-ids-file", default="", help="可选：从文本文件读取逗号/换行分隔的真实 spuId")
-    ap.add_argument("--keywords", default="连衣裙,外套,卫衣,衬衫,运动鞋,面膜", help="关键词模式：搜索关键词，逗号分隔（--spu-ids 为空时生效）")
+    ap.add_argument("--keywords", default="", help="搜索关键词（逗号分隔）。不传时：商品模式用 --category-profile 画像词库或全品类词库；评论模式用默认词）")
     ap.add_argument("--search-pages-per-kw", type=int, default=2, help="关键词模式每个关键词搜索页数（pageOffset 递增）")
     ap.add_argument("--limit", type=int, default=300, help="目标评论条数，默认 300")
     ap.add_argument("--max-pages-per-product", type=int, default=40, help="单 SPU 最大翻页数上限（轮询翻页保证商品多样性）")
@@ -562,7 +832,13 @@ def main():
     ap.add_argument("--resume", action="store_true",
                     help="从 --out 已有 CSV 恢复行并自动跳过已采 review_id（为避免唯品会不满 20 条的短页漏采，续跑从第 1 页起重扫并去重）")
     ap.add_argument("--overwrite", action="store_true", help="显式允许覆盖 --out 已有文件（与 --resume 同时给时以 --resume 为准）")
+    ap.add_argument("--unit", choices=["review", "product"], default="review", help="review=按评论条数（默认旧模式）；product=按唯一商品计数（每行一个不同 spu_id）")
+    ap.add_argument("--target-products", type=int, default=None, help="商品粒度模式下的目标唯一商品数（不给则取 --limit 数值）")
+    from category_utils import add_category_unit_args
+    add_category_unit_args(ap)
     args = ap.parse_args()
+    if getattr(args, "unit", "review") == "product":
+        return run_product_unit(args)
 
     # 在读取登录态与发任何网络请求前先检查输出文件，杜绝误覆盖
     rows = prepare_output_file(args.out, args.resume, args.overwrite)
@@ -604,7 +880,7 @@ def main():
     if pool:
         print(f"[模式] --spu-ids 直连模式：跳过 shopping 搜索/module 接口，直接使用 {len(pool)} 个已知真实 spuId", flush=True)
     elif len(rows) < args.limit:
-        keywords = [k.strip() for k in args.keywords.split(",") if k.strip()]
+        keywords = [k.strip() for k in (args.keywords or "连衣裙,外套,卫衣,衬衫,运动鞋,面膜").split(",") if k.strip()]
         print(f"[模式] 关键词两段式链路（productId -> module/list/v2 真 spuId）：关键词 {keywords}", flush=True)
         try:
             product_ids_all = []
