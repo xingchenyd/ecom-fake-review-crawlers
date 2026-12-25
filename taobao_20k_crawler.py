@@ -1129,6 +1129,47 @@ class ProductSearchEnricher:
 
 # ------------------ 原子落盘与断点状态 ------------------
 
+def build_stratified_pending_ids(rows, enriched_set):
+    """阶段2待富化队列分层交错排序（方案A）：
+    按 extra_json.sub_category 分桶 -> 桶内固定随机种子打乱 -> 跨桶轮转交错拼接。
+    保证阶段2先处理的几千个商品在各细分子类间均匀分布，不因先搜哪个关键词而挤占名额；
+    与 enriched_set 幂等配合，中断 --resume 重建队列时依然保持子类均衡且不重复富化已完成行。
+    """
+    from collections import defaultdict
+    buckets = defaultdict(list)
+    fallback = []
+    for r in rows:
+        sid = str(r.get("spu_id") or "")
+        if not sid or sid == NA or sid in enriched_set:
+            continue
+        sub = None
+        try:
+            ex = json.loads(r.get("extra_json") or "{}")
+            if isinstance(ex, dict):
+                sub = ex.get("sub_category")
+        except Exception:
+            pass
+        if sub in (None, "", NA):
+            fallback.append(sid)
+        else:
+            buckets[str(sub)].append(sid)
+    rng = random.Random(20261225)
+    keys = sorted(buckets.keys())
+    for k in keys:
+        rng.shuffle(buckets[k])
+    rng.shuffle(fallback)
+    ordered = []
+    pos = 0
+    max_len = max([len(v) for v in buckets.values()] + [0])
+    while pos < max_len:
+        for k in keys:
+            if pos < len(buckets[k]):
+                ordered.append(buckets[k][pos])
+        pos += 1
+    ordered.extend(fallback)
+    return ordered
+
+
 def save_csv_atomic(path, rows):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp = path + ".tmp"
@@ -1454,8 +1495,9 @@ def main():
             else:
                 print(f"[阶段2启动] 对主表 {len(main_rows)} 个商品滚动补详情与内嵌真实评论；导航间隔 >= {client.detail_sleep:.1f}s（另含页面加载等待）", flush=True)
             consecutive_err = 0
-            # 初始化待处理商品队列：主表中尚未成功补过详情的 spu_id
-            pending_ids = [str(r["spu_id"]) for r in main_rows if str(r["spu_id"]) not in enriched_set]
+            # 初始化待处理商品队列：主表中尚未成功补过详情的 spu_id（按细分子类分层交错，保证前期样本子类均衡）
+            pending_ids = build_stratified_pending_ids(main_rows, enriched_set)
+            print(f"[阶段2队列] 待详情富化 {len(pending_ids)} 个商品，已按细分子类分层交错排序（先富化样本在各子类均衡分布，全部 2 万最终都会覆盖）。", flush=True)
             retry_once_ids = set()   # 瞬时异常已重试过 1 次的商品 ID（最多重试 1 次，绝不死循环）
 
             def ensure_main_row_from_candidate(cid, cmeta):
