@@ -528,15 +528,26 @@ def build_stats(rows, client, limit, elapsed, stopped_reason, skipped_core,
 
 
 def collect(client, keywords, pages, limit, resume_ids, out_path, category_group,
-            max_rates_per_item=2, fetch_rates=True):
-    """按关键词搜索、逐商品取详情与卖家评价，写出 38 列 CSV 与核验统计。"""
+            max_rates_per_item=2, fetch_rates=True, item_ids=None, max_search_requests=20):
+    """按关键词搜索或按商品ID列表取详情与卖家评价，写出 38 列 CSV 与核验统计。"""
     t0 = time.time()
     summaries = []
     seen = set()
-    pool_target = max(limit, 30) if pages <= 0 else None
-    for kw in keywords:
-        max_page = pages if pages > 0 else 10
+    search_reqs = 0
+    if item_ids:
+        # 直接指定商品ID可完全跳过搜索接口，避免搜索配额耗尽后连带详情被风控
+        for i in item_ids:
+            if i not in seen:
+                seen.add(i)
+                summaries.append({"item_id": i, "title": "", "area": "",
+                                  "price": NA, "pic_url": NA, "seller_nick": "",
+                                  "keyword": keywords[0] if keywords else ""})
+    pool_target = None if item_ids else max(min(limit, 150), 30)
+    for kw in (() if item_ids else keywords):
+        max_page = pages if pages > 0 else 5
         for page in range(1, max_page + 1):
+            if search_reqs >= max_search_requests:
+                break
             if pool_target and len(summaries) >= pool_target:
                 break
             payload = {
@@ -555,6 +566,7 @@ def collect(client, keywords, pages, limit, resume_ids, out_path, category_group
                 "userPositionJson": "{}",
             }
             res = client.call(SEARCH_API, payload, "a21ybx.search.0.0")
+            search_reqs += 1
             result_list = (res.get("data") or {}).get("resultList") or []
             for entry in result_list:
                 s = parse_summary(entry)
@@ -678,6 +690,10 @@ def main():
                     help="每个商品最多附几条卖家评价（评价全局不重复，默认 2）")
     ap.add_argument("--no-rates", action="store_true",
                     help="跳过卖家评价接口：每商品仅 1 次详情请求，1000 行对应 1000 个商品，风控风险最低")
+    ap.add_argument("--item-ids-file", default="",
+                    help="商品ID列表文件（逗号/空格/换行分隔），指定后跳过搜索接口直接采详情")
+    ap.add_argument("--max-search-requests", type=int, default=20,
+                    help="搜索阶段最多发起的请求次数，避免搜索配额打满后连带详情被风控")
     args = ap.parse_args()
 
     cookie_header = load_cookie(args.state, args.cookie)
@@ -686,10 +702,14 @@ def main():
         raise SystemExit("请提供至少一个搜索关键词")
     resume_ids = load_resume_ids(args.out) if args.resume else set()
     client = XianyuClient(cookie_header, args.sleep)
+    item_ids = None
+    if args.item_ids_file:
+        with open(args.item_ids_file, encoding="utf-8") as f:
+            item_ids = [x for x in re.split(r"[\s,，]+", f.read()) if x.isdigit()]
     try:
         written, skipped, sellers, reason = collect(
             client, keywords, args.pages, args.limit, resume_ids, args.out, args.category,
-            args.max_rates_per_item, not args.no_rates,
+            args.max_rates_per_item, not args.no_rates, item_ids, args.max_search_requests,
         )
     except RiskBlocked:
         print("风控停止，已保存断点；请冷却后加 --resume 并用更高 --sleep 续跑", file=sys.stderr)
