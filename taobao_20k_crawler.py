@@ -653,6 +653,43 @@ def enrich_row_with_detail(row, meta, item_id, rev, extra_meta, used_review_ids,
         })
         if row.get("product_attrs") in (None, NA, "") or not str(row.get("product_attrs")).startswith("{"):
             row["product_attrs"] = tb.as_json({})
+        # 从 hydration res 补充更多公开非评论字段（存在才写，绝不伪造）
+        pc_buy = ((rev or {}).get("pcTrade") or {}).get("pcBuyParams") or {}
+        item_raw = (rev or {}).get("item") or {}
+        # 划线/吊牌原价回退：current_price / buy_now 为吊牌一口价，仅在严格大于详情展示现价时作为 original_price
+        if row.get("original_price") in (None, NA, ""):
+            for _cand in (pc_buy.get("current_price"), pc_buy.get("buy_now")):
+                _op = tb.norm_price(_cand)
+                if _op != NA and tb.norm_price(price) != NA and float(_op) > float(tb.norm_price(price)):
+                    row["original_price"] = _op
+                    break
+        # 原始平台类目 ID 回退：pcTrade.pcBuyParams.rootCatId
+        if extra_meta.get("category_id_raw") in (None, NA, "") and pc_buy.get("rootCatId") not in (None, "", NA):
+            extra_meta["category_id_raw"] = str(pc_buy["rootCatId"])
+        # 各规格库存汇总（非评论商品供给特征）
+        sk2info = ((rev or {}).get("skuCore") or {}).get("sku2info") or {}
+        stock_total, stock_in_sku_cnt = 0, 0
+        for _sk, _info in sk2info.items():
+            if str(_sk) == "0" or not isinstance(_info, dict):
+                continue
+            _q = _info.get("quantity")
+            if isinstance(_q, (int, float)) and _q >= 0:
+                stock_total += int(_q)
+                stock_in_sku_cnt += 1
+        vids_raw = item_raw.get("videos") or []
+        vids = []
+        if isinstance(vids_raw, list):
+            for _v in vids_raw:
+                _vu = _v.get("url") if isinstance(_v, dict) else (_v if isinstance(_v, str) else None)
+                if isinstance(_vu, str) and _vu.strip():
+                    _vu = ("https:" + _vu.strip()) if _vu.strip().startswith("//") else _vu.strip()
+                    if _vu.startswith("http") and _vu not in vids:
+                        vids.append(_vu)
+        desc_url_d = item_raw.get("taobaoDescUrl") or item_raw.get("pcADescUrl") or pc_buy.get("descUrl")
+        if isinstance(desc_url_d, str) and desc_url_d.strip():
+            desc_url_d = ("https:" + desc_url_d.strip()) if desc_url_d.strip().startswith("//") else desc_url_d.strip()
+        else:
+            desc_url_d = None
         extra_meta.update({
             "detail_enriched": True,
             "detail_enrich_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -664,7 +701,14 @@ def enrich_row_with_detail(row, meta, item_id, rev, extra_meta, used_review_ids,
             "review_enriched": False,
             "subtitle": meta.get("subtitle") if meta.get("subtitle") not in (None, "") else NA,
             "aging_desc": meta.get("aging_desc") if meta.get("aging_desc") not in (None, "") else NA,
-            "taobao_desc_url": meta.get("taobao_desc_url") if meta.get("taobao_desc_url") not in (None, "") else NA,
+            "taobao_desc_url": (meta.get("taobao_desc_url") if meta.get("taobao_desc_url") not in (None, "") else (desc_url_d or NA)),
+            "shipping_fee_desc": pc_buy.get("who_pay_ship") or NA,
+            "item_region": pc_buy.get("region") or NA,
+            "seller_nick": pc_buy.get("seller_nickname") or NA,
+            "sales_volume_text": item_raw.get("vagueSellCount") or old_ex.get("pay_count_text") or NA,
+            "spu_video_urls": vids if vids else [],
+            "total_stock_qty": stock_total if stock_in_sku_cnt > 0 else NA,
+            "in_stock_sku_count": stock_in_sku_cnt if stock_in_sku_cnt > 0 else NA,
             "sku_count": len(spm),
             "sku_price_min": round(pvals[0], 2) if pvals else NA,
             "sku_price_max": round(pvals[-1], 2) if pvals else NA,
