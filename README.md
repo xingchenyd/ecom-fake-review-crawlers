@@ -545,3 +545,23 @@ python verify_output.py --merge part1.csv part2.csv part3.csv --out merged.csv -
 - 每次运行会在输出 CSV 同目录生成 `<文件名>_stats.json`，记录真实请求次数、实际间隔、入池商品、跳过条数（`skipped_rows_missing_core` / 唯品会另有 `skipped_rows_spu_mismatch`）、三核心达标率、逐列填充率、缺失原因与停止原因（`target_reached` / `risk_control_stopped` 等），保证论文与考核报告中的实验数据可核验、可追溯。
 - 本仓库三份代码的 `FIELDS` 常量已断言**逐字一致（38 列）**，跨平台合并成一个总表时可直接按列名纵向拼接 `concat`。
 
+## 9. 闲鱼（新增，@rosefinch55 负责）
+
+> 本节由闲鱼爬虫协作者追加，前 8 节与 38 列字段口径保持不变。
+
+- 脚本：`xianyu_crawler.py`（仅依赖 Python 标准库）
+- 字段口径：沿用统一 38 列 `FIELDS`，运行时从 `dangdang_crawler.py` 解析并断言逐字一致；`platform=xianyu`，`truth_label` 恒为 `NA`
+- 品类：默认数码品类 10 个关键词（手机、笔记本电脑、相机、耳机、平板电脑、智能手表、机械键盘、显卡、充电宝、路由器），`extra_json.category_group=数码`
+- 登录要求：需要登录态，通过 `--state <storage_state.json>` 或 `--cookie` 传入已登录 `www.goofish.com` 的 Cookie；登录态文件不入库
+- 接口链路：`mtop.taobao.idlemtopsearch.pc.search/1.0`（选品）→ `mtop.taobao.idle.pc.detail/1.0`（标题、描述、全部商品图、价格、属性）→ `mtop.idle.web.trade.rate.list/1.0`（卖家交易评价）。闲鱼商品页没有商品维度评论区，评价挂在卖家名下且 `cardData.itemId=0`，作为评论辅助证据附在同卖家商品行，`extra_json` 标明 `review_source=seller_trade_rate`
+- 运行命令：
+
+```bash
+python xianyu_crawler.py --limit 300 --out xy_300.csv
+
+# 以商品图文一致性为主时跳过评价接口，每商品仅 1 次详情请求：
+python xianyu_crawler.py --limit 1000 --no-rates --sleep 3.0 --out xy_1000.csv
+```
+
+- 实测结果：1000 条（含卖家评价版），三核心字段 100.0%，覆盖 60 个商品、49 个卖家、834 条不同评价，144 次请求、319.57 秒，停止原因 `target_reached`，统一验收脚本通过。第二轮提高商品多样性后连续请求触发 `FAIL_SYS_USER_VALIDATE RGV587_ERROR::SM`，按纪律立即停止（退出码 `2`）并保存断点，冷却后加 `--resume`、提高 `--sleep` 续跑
+
